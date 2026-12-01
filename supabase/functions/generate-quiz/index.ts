@@ -3,8 +3,38 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { renderGuide, LEVEL_SENTENCE_LENGTH, sentenceLengthRange, type CefrLevel } from "../_shared/grammar.ts";
 import { A1_VOCAB } from "../_shared/vocab-a1.ts";
 import {
+  normalizeHint,
+  normalizeProblemHints,
+  parsePartOfSpeech,
+  PARTS_OF_SPEECH,
+  type PartOfSpeech,
+} from "./hint-normalize.ts";
+import {
+  blankCount,
+  countHints,
+  findRepeatExcess,
+  hintKey,
+  isAdverbItem,
+  isBetterRegeneration,
+  lengthDeviation,
+  MAX_BARE_ENDINGS,
+  normalizeBlank,
+  rejectLengthFix,
+  rejectRepeatReplacement,
+  repairStructure,
+  repeatHintCap,
+  resolveFixedHint,
+  restoreBlank,
+  structureIssue,
+  tolerantRange,
+} from "./quality-rules.ts";
+import { generateInBatches, matchProblems, splitWords } from "./batch.ts";
+import { NOUN_GRAMMAR_EXAMPLES } from "./noun-grammar.ts";
+import {
   callClaude,
+  type CallClaudeOptions,
   ClaudeApiError,
+  type ClaudeCallResult,
   stripMarkdownJsonFence,
   type ClaudeJsonSchemaFormat,
 } from "../_shared/claude.ts";
@@ -21,6 +51,7 @@ function generateQuizOutputSchema(includeShort: boolean): ClaudeJsonSchemaFormat
     : {};
   const required = [
     "word",
+    "part_of_speech",
     "answer",
     "sentence",
     "hint",
@@ -39,6 +70,9 @@ function generateQuizOutputSchema(includeShort: boolean): ClaudeJsonSchemaFormat
             type: "object",
             properties: {
               word: { type: "string" },
+              // 서버 내부 검사용(부사·명사 구조 검사). 응답을 만들 때 옮기지 않으므로
+              // 클라이언트와 저장 데이터에는 나가지 않는다.
+              part_of_speech: { type: "string", enum: [...PARTS_OF_SPEECH] },
               answer: { type: "string" },
               sentence: { type: "string" },
               hint: { type: "string" },
@@ -131,6 +165,9 @@ interface Problem {
   short_translation?: string;
 }
 
+/** 모델이 준 그대로의 문제. part_of_speech는 서버 안에서만 쓰고 Problem으로 옮기지 않는다. */
+type RawProblem = Problem & { part_of_speech?: unknown };
+
 interface MatchupProblem {
   problem_id: string;
   korean_text: string;
@@ -191,37 +228,54 @@ function shortSentenceLen(difficulty: string): string {
 
 /**
  * §8 자기 점검 블록. generateDetailedPrompt·generatePromptModePrompt가 공유한다(문구 동일).
+ * 항목 번호와 "N 가지" 개수는 배열에서 자동으로 매긴다(손으로 맞추다 어긋나지 않게).
  *
- * ⑤(문법 자기점검)는 A1을 제외한다 — A1은 §3 라벨에 "반드시 포함"이 없어 문법이
+ * "hint가 단순 종결어미뿐인가"는 A1을 제외한다 — A1은 §3 라벨에 "반드시 포함"이 없어 문법이
  * 필수가 아니므로, 이 체크를 A1에도 적용하면 없는 규칙을 검증하라는 모순이 된다.
+ * (실측 2026-08-21: B1 15문제 중 5개가 hint "-았/었어요" 단독으로만 나와서 추가했다.)
  *
- * 실측(2026-08-21): ④를 추가했는데도 B1 15문제 중 5개가 hint "-았/었어요" 단독으로만
- * 나왔다(895b3dc가 §3을 "필수"로 격상했는데도 마지막 재확인이 없어 못 걸렀다) — 그래서
- * ④와 같은 패턴(자연스러움이 항상 우선이라는 단서 포함)으로 ⑤를 추가한다.
+ * "같은 hint"와 "명사·부사 answer" 점검은 선생님 피드백(15문제에 "이/가" 4번, 부사·명사
+ * answer에 서술어가 섞임)으로 추가했다. 코드 쪽 검사는 quality-rules.ts에 있다.
  *
- * ⑥(short_sentence 길이)은 includeShort일 때만 넣는다 — §2 후보 평가는 빈칸 채우기
- * sentence 얘기라 short_sentence(§6-3, 별도 규격)는 거기 안 걸린다. 실측(2026-08-21):
- * ④·⑤ 배포 후에도 short_sentence 어절 평균이 4.51(지시 6-8) — sentence 쪽만 좋아지고
- * short_sentence는 그대로였다. 자기점검이 아예 없었으니 당연한 결과.
+ * short_sentence 길이는 includeShort일 때만 넣는다 — §2 후보 평가는 빈칸 채우기 sentence
+ * 얘기라 short_sentence(§6-3, 별도 규격)는 거기 안 걸린다. 실측(2026-08-21): 자기점검이
+ * 없을 때 short_sentence 어절 평균이 4.51(지시 6-8)이었다.
  */
-function selfCheckSection(difficulty: string, includeShort = false): string {
-  const includeGrammarCheck = difficulty !== "A1";
-  const grammarCheckItem = includeGrammarCheck
-    ? `
-⑤ **hint가 단순 종결어미뿐인가** — hint가 "-아/어요", "-았/었어요", "-습니다" 같은 기본
+function selfCheckSection(
+  difficulty: string,
+  includeShort = false,
+  problemCount: number | null = null,
+  split?: SplitInfo,
+): string {
+  const items = [
+    `**모든 sentence에 "( )"가 정확히 한 번 있는가** — 정답을 채운 완성 문장이면 answer 자리를 "( )"로 되돌리세요.`,
+    `**목록 밖 문법 금지** — 사용한 문법이 위 ${difficulty} 목록에 실제로 있는지 확인하세요.
+   목록에 없으면 학생이 아직 배우지 않은 문법이므로 쓰지 말고, 목록 안의 다른 문법으로 바꾸세요.
+   대상 단어를 제외한 나머지 어휘도 ${difficulty} 수준을 넘지 않아야 합니다.`,
+    `**( ) 뒤에 보조용언이 남지 않았는가** — "( ) 해요", "( ) 싶어요", "( ) 있어요"는 전부 틀렸습니다.
+   그 보조용언까지 answer에 넣고 sentence에서는 빼세요.`,
+    `**hint에 종결 어미를 붙였는가** — answer가 "-아/어요"나 "-습니다"로 끝나면
+   hint도 "기본 문법 + 아/어요" 형태여야 합니다.`,
+    `**sentence가 §3의 "길이:" 범위 안인가** — "( )"에 answer를 넣어 읽었을 때의 어절 수를
+   세어(출력에는 "( )" 유지) 범위를 벗어났으면, 부족하면 상황·이유·부가설명을 자연스럽게 덧붙이고 초과하면
+   군더더기를 정리해 조정하세요. 단, 이 점검은 §1·§7보다 낮은 우선순위입니다 — 억지로
+   끼워 맞춰 부자연스러워질 바엔 범위를 살짝 벗어나는 쪽을 택하세요.`,
+    `**명사·부사 answer에 서술어가 섞이지 않았는가** — §4대로 서술어를 ( ) 뒤로 옮기세요.`,
+    `**같은 hint가 조사까지 세어 ${hintCapText(difficulty, problemCount, split)}을 넘지 않는가** — 넘으면 §2 Step 3대로 바꾸세요(§1보다 낮은 우선순위).`,
+  ];
+  if (difficulty !== "A1") {
+    items.push(`**hint가 단순 종결어미뿐인가** — hint가 "-아/어요", "-았/었어요", "-습니다" 같은 기본
    종결형 하나뿐이면, 위 §3 목록에서 자연스럽게 결합할 수 있는 ${difficulty} 문법이 있는지
    다시 확인해 추가하세요. 단, 억지로 끼워 넣어 부자연스러워질 바엔 종결어미만 쓰는 쪽을
-   택하세요(이 점검도 §1보다 낮은 우선순위입니다).`
-    : "";
-  const shortCheckItem = includeShort
-    ? `
-⑥ **short_sentence 길이를 지켰는가** — short_sentence의 어절 수를 세어 §6-3에 명시된
+   택하세요(이 점검도 §1보다 낮은 우선순위입니다).`);
+  }
+  if (includeShort) {
+    items.push(`**short_sentence 길이를 지켰는가** — short_sentence의 어절 수를 세어 §6-3에 명시된
    ${shortSentenceLen(difficulty)} 범위인지 확인하세요. 이 점검도 §1보다 낮은
    우선순위입니다 — 억지로 늘리거나 줄여 부자연스러워질 바엔 범위를 살짝 벗어나는
-   쪽을 택하세요.`
-    : "";
-  const itemCount = 3 + Number(includeGrammarCheck) + 1 + Number(includeShort);
-  const count = ["", "한", "두", "세", "네", "다섯", "여섯"][itemCount];
+   쪽을 택하세요.`);
+  }
+  const count = ["", "한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉"][items.length];
 
   return `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 §8. 자연스러움 최종 점검
@@ -230,17 +284,7 @@ function selfCheckSection(difficulty: string, includeShort = false): string {
 · 문장 끝에 마침표(.) 또는 물음표(?)를 반드시 붙이세요.
 
 각 문제를 출력하기 전에 아래 ${count} 가지를 스스로 확인하세요.
-① **목록 밖 문법 금지** — 사용한 문법이 위 ${difficulty} 목록에 실제로 있는지 확인하세요.
-   목록에 없으면 학생이 아직 배우지 않은 문법이므로 쓰지 말고, 목록 안의 다른 문법으로 바꾸세요.
-   대상 단어를 제외한 나머지 어휘도 ${difficulty} 수준을 넘지 않아야 합니다.
-② **( ) 뒤에 보조용언이 남지 않았는가** — "( ) 해요", "( ) 싶어요", "( ) 있어요"는 전부 틀렸습니다.
-   그 보조용언까지 answer에 넣고 sentence에서는 빼세요.
-③ **hint에 종결 어미를 붙였는가** — answer가 "-아/어요"나 "-습니다"로 끝나면
-   hint도 "기본 문법 + 아/어요" 형태여야 합니다.
-④ **sentence가 §3의 "길이:" 범위 안인가** — 완성 문장(( ) 안에 answer를 채운 상태)의 어절 수를
-   세어 범위를 벗어났으면, 부족하면 상황·이유·부가설명을 자연스럽게 덧붙이고 초과하면
-   군더더기를 정리해 조정하세요. 단, 이 점검은 §1·§7보다 낮은 우선순위입니다 — 억지로
-   끼워 맞춰 부자연스러워질 바엔 범위를 살짝 벗어나는 쪽을 택하세요.${grammarCheckItem}${shortCheckItem}
+${items.map((item, i) => `${"①②③④⑤⑥⑦⑧⑨"[i]} ${item}`).join("\n")}
 · ${difficulty} 어휘 수준을 준수하되, 문맥상 자연스러운 표현을 우선하세요.`;
 }
 
@@ -367,7 +411,172 @@ ${A1_VOCAB.join(", ")}
 `;
 }
 
-const generateDetailedPrompt = (words: string[], difficulty: string, languageName: string, includeShort = false) => {
+/** 알 수 없는 급수는 다른 코드와 마찬가지로 A1로 본다. */
+function toCefrLevel(difficulty: string): CefrLevel {
+  return CEFR_LEVELS.includes(difficulty as CefrLevel) ? (difficulty as CefrLevel) : "A1";
+}
+
+/** 명사에 직접 붙는 문법 예시(answer와 hint만). 해당 급수의 문법만 보여준다(noun-grammar.ts). */
+function nounGrammarShort(difficulty: string): string {
+  return NOUN_GRAMMAR_EXAMPLES[toCefrLevel(difficulty)]
+    .map((e) => `"${e.answer}"→hint "${e.hint}"`)
+    .join(", ");
+}
+
+/** 명사 answer에 서술어를 넣지 말라는 ✗/✓ 예시. "-(으)ㄹ까 봐"는 B1 문법이라 B1에만 보여준다. */
+function nounPredicateExample(difficulty: string): string {
+  return difficulty === "B1"
+    ? `    ✗ answer "엄지발가락을 다칠까 봐"  ✓ sentence "문에 ( ) 다칠까 봐 조심했어요.", answer "엄지발가락을", hint "을/를"`
+    : `    ✗ answer "커피를 마시고 싶어요"  ✓ sentence "따뜻한 ( ) 마시고 싶어요.", answer "커피를", hint "을/를"`;
+}
+
+/** 명사+인(관형형) hint 표기. A1 목록에는 "명사+인"이 없어 A1에는 넣지 않는다. */
+function nounAdnominalRule(difficulty: string): string {
+  return difficulty === "A1"
+    ? ""
+    : `
+· 명사+인(관형형): "불규칙적인" → "이다 + -(으)ㄴ"`;
+}
+
+/** 빈칸 규칙. 상세·프롬프트 모드(§4 맨 앞)와 단순 프롬프트가 같은 문구를 쓴다. */
+function blankRule(): string {
+  return `▶ 빈칸: sentence에는 "( )"가 정확히 한 번 있어야 합니다. answer를 sentence에 그대로 쓰지 말고 그 자리를 "( )"로 비우세요.
+    ✗ "저는 아침에 커피만 마셔요."  ✓ "저는 아침에 ( ) 마셔요."
+`;
+}
+
+/** 퀴즈를 두 묶음으로 나눠 부를 때, 한 묶음 프롬프트가 알아야 할 나머지. */
+interface SplitInfo {
+  total: number;
+  otherWords: string[];
+}
+
+/**
+ * 같은 hint 상한 문구. 숫자는 코드 검사와 같은 함수(repeatHintCap)에서 얻는다.
+ * 묶음이면 전체 상한의 절반을 목표로 하되 한 번 더 여유를 준다 — 전체 2번을 묶음당 딱 1번으로
+ * 못박으면 명사가 많은 묶음에서 조사를 억지로 바꾸게 된다. 최종 판정은 합친 뒤 2차 검사가 한다.
+ */
+function hintCapText(difficulty: string, problemCount: number | null, split?: SplitInfo): string {
+  if (split) {
+    const half = Math.max(1, Math.floor(repeatHintCap(difficulty, split.total) / 2));
+    return `되도록 ${half}번, 많아도 ${half + 1}번`;
+  }
+  return problemCount === null
+    ? `문제 15개 기준 최대 ${repeatHintCap(difficulty, 15)}번(문제가 더 많으면 그 비율만큼)`
+    : `최대 ${repeatHintCap(difficulty, problemCount)}번`;
+}
+
+/** §2 Step 3에 넣는 같은 hint 상한 규칙. generateDetailedPrompt·generatePromptModePrompt 공유. */
+function hintCapRule(difficulty: string, problemCount: number | null, split?: SplitInfo): string {
+  return `  · 같은 hint 상한: 조사(이/가, 을/를 등)도 세어 같은 hint는 ${hintCapText(difficulty, problemCount, split)}까지만 쓰세요.
+    넘으면 다른 조사, §4의 명사에 직접 붙는 문법, §3의 다른 문법으로 바꾸세요. 단, 어색해지면 그대로 두세요(§1 우선).`;
+}
+
+/**
+ * §4·§5·§6. generateDetailedPrompt와 generatePromptModePrompt가 공유한다. 다운스트림 파생
+ * 로직(매치업·답 입력·문장 만들기, QuizPreview의 녹음 문장 생성)이 이 규칙들의 결과 형태를
+ * 전제로 하므로 두 프롬프트가 반드시 같은 문구를 써야 한다.
+ */
+function blankRulesSection(difficulty: string, languageName: string): string {
+  return `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+§4. 빈칸·정답 작성 규칙
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+${blankRule()}
+▶ 품사(part_of_speech): noun(단위명사·"○○적" 포함), verb, adjective, adverb, idiom(관용구), other 중 하나.
+
+▶ 명사 어휘:
+  · answer = "명사 + 조사" 또는 "명사 + 명사에 직접 붙는 문법". 서술어 동사·형용사는 sentence의 ( ) 뒤에 남깁니다.
+    (명사에 "이다" 계열 문법을 붙여 끝낼 때만 ( )가 문장 끝에 올 수 있습니다.)
+${nounPredicateExample(difficulty)}
+  · 조사를 sentence에 쓰지 마세요 — 조사는 answer에 포함됩니다.
+  · 주어 자리("이/가")에 몰지 말고 장소·시간·수단·대상·이유 등 여러 자리에서, 조사와 §3 ${difficulty} 목록의
+    명사에 직접 붙는 문법(목록 밖은 금지)을 고루 쓰세요. 예: ${nounGrammarShort(difficulty)}
+  · 예: word "미술관" → sentence "내일 친구하고 ( ) 가요.", answer "미술관에", hint "에"
+  · word가 "숫자 + 단위명사"(예: "한 통", "두 명", "세 개") 형태면 숫자는 word 자체에 포함돼
+    있어도 sentence에 남기고, ( )와 answer에는 단위명사+조사만 넣으세요 — 숫자는 셀 때마다
+    바뀌는 수량 표현이지 그 단어의 일부가 아닙니다. hint에는 "[단위 명사]+조사" 식으로 표기해
+    단위명사 어휘라는 걸 밝히세요.
+    ✗ word "한 통" → sentence "편지 ( ) 받았어요.", answer "한 통을"  ← 숫자까지 answer에 있다
+    ✓ word "한 통" → sentence "편지 한 ( ) 받았어요.", answer "통을", hint "[단위 명사]+을/를"
+
+▶ 부사 어휘: answer = 부사만(word 그대로), hint = "". 서술어와 문법은 모두 sentence에 남깁니다.
+    ✗ sentence "저는 그 친구를 ( ).", answer "자주 만나요"  ✗ sentence "자주 친구를 ( ).", answer "만나요"
+    ✓ word "자주" → sentence "저는 그 친구를 ( ) 만나요.", answer "자주", hint ""
+
+▶ 동사/형용사 어휘:
+  · answer = "어휘 활용형 + 문법 패턴" 전체를 포함. 문법을 answer와 sentence에 쪼개지 마세요.
+  · sentence의 ( ) 뒤에 문법 요소가 남아있으면 안 됩니다. (문장 부호는 가능)
+    특히 보조용언("하다", "싶다", "있다", "되다", "보다", "좋겠다", "보이다", "만하다")을 ( ) 밖에 남기지 마세요.
+    ✗ "서로 의견을 ( ) 해요."   + answer "존중해야"       ← "해요"가 밖에 남았다
+    ✓ "서로 의견을 ( )."        + answer "존중해야 해요"
+    ✗ "다음 주까지 ( ) 좋겠어요." + answer "돌려받았으면"  ← "좋겠어요"가 밖에 남았다
+    ✓ "다음 주까지 ( )."          + answer "돌려받았으면 좋겠어요", hint "-았/었으면 좋겠다 + 아/어요"
+  · 관형사형일 때: ( ) 바로 뒤에 수식 대상 명사가 옵니다.
+  · 예: word "오다" → sentence "하늘을 보니 비가 ( ).", answer "올 것 같아요", hint "-(으)ㄹ 것 같다 + 아/어요"
+  · 예: word "가다" → sentence "학교에 ( ) 밥 먹었어요.", answer "가기 전에", hint "-기 전에"
+  · 예: word "주요하다" → sentence "경제에 ( ) 역할을 합니다.", answer "주요한", hint "-(으)ㄴ"
+
+▶ 관용구(붙박이 목적어·조사가 있는 동사구) — 예: 침을 뱉다, 눈을 질끈 감다, 마음에 걸리다:
+  · word가 "N을/를/에/에서 (부사) V" 형태면 이 규칙을 씁니다. 그 N과 조사는 다른 명사로
+    바꿀 수 없는 관용구 자체의 일부이므로, sentence에 남기지 말고 answer에 통째로 포함합니다.
+  · answer = 관용구 전체(붙박이 목적어+조사 포함) + 문법 패턴. 위 "동사/형용사 어휘" 규칙과
+    똑같이 ( ) 뒤에 아무것도 안 남게 합니다.
+  · 예: word "침을 뱉다" → sentence "화가 많이 났지만 길에 ( ).", answer "침을 뱉지는 않았어요", hint "-지 않다 + 았/었어요"
+  · 예: word "눈을 질끈 감다" → sentence "너무 무서운 장면이 나와서 ( ).", answer "눈을 질끈 감았어요", hint "-았/었어요"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+§5. hint 작성 규칙
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+· hint에는 설명·의미를 쓰지 말고 문법 형태만 간결하게 표기하세요.
+  **"관용구", "관용구 그대로", "관용구 + " 같은 라벨이나 "하도"·"너무" 같은 부사를 hint에
+  끼워 넣지 마세요 — 그건 설명이지 문법 형태가 아닙니다.**
+  ✗ "관용구 + -았/었다"  → ✓ "-았/었다"
+  ✗ "관용구 그대로"      → ✓ answer가 활용 안 된 원형 그대로면(예: "고개를 젓다"→"고개를 저었다"처럼
+    활용됐다면 그 활용형에 맞는 문법을) 실제 어미를 표기하세요.
+  ✗ "하도 -아/어서"      → ✓ "-아/어서" (부사 "하도"는 sentence에 남기고 hint에서 뺍니다)
+· 명사: 사용된 조사를 표기하되, **그 조사가 앞말 받침에 따라 형태가 갈리는 조사(이/가, 은/는, 을/를, (으)로, (이)라고 등)면
+  문장에 실제 쓰인 형태 하나만 쓰지 말고 반드시 두 형태를 "/"로 묶어 표기하세요** — 받침 유무와 무관한 하나의 문법
+  항목이라는 뜻입니다. 받침에 따라 갈리지 않는 조사(에, 에서, 의, 도 등)만 단일 형태로 씁니다.
+  ✗ "는" (정답이 "상사는")                                → ✓ "은/는"
+  ✗ "으로" (정답이 "부서로")                               → ✓ "(으)로"
+  예: "에" · "(으)로" · "을/를" · "한테" · "은/는" · "에서" · "이/가".
+· word 자체는 hint에 쓰지 말고, 받침에 따라 갈리는 어미는 합쳐 적으세요. ✗ "가다 + -을 때" → ✓ "-(으)ㄹ 때"
+· 부사: ""${nounAdnominalRule(difficulty)}
+· 동사/형용사 단독 활용: "-아/어요", "-기 전에", "-느라고", "-게 되다" 등.
+· 관형사형: "-(으)ㄴ", "-는", "-(으)ㄹ"
+· 목록의 "(요)"는 answer가 "요"로 끝나면 "요"로 적고, 아니면 빼세요.
+· 복합 구성: "기본 문법 + 종결 어미" 형식.
+  **answer가 종결형(-아/어요, -습니다, -았/었어요 …)으로 끝나면 종결 어미를 " + "로 반드시 붙이세요.**
+  기본 문법만 적고 종결 어미를 빠뜨리는 것이 가장 흔한 실수입니다.
+  예: "가기로 했습니다"     → "-기로 하다 + 습니다"
+  예: "할 수 있었어요"      → "-(으)ㄹ 수 있다 + 았/었어요"
+  예: "존중해야 해요"       → "-아야/어야 하다 + 아/어요"   (✗ "-아야/어야 하다" 만 쓰면 안 됨)
+  예: "남아 있어요"         → "-아/어 있다 + 아/어요"
+  예: "시간을 보내고 싶어요" → "-고 싶다 + 아/어요"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+§6. 번역(translation) 규칙
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+· ( )가 아닌 answer가 들어간 완전한 문장을 ${languageName}로 자연스럽게 번역하세요.
+· 정답 단어의 핵심 의미(순수 어휘)만 대괄호 []로 감싸세요. 문법 패턴·보조 동사는 대괄호 밖에 둡니다.
+  전치사·목적어 대명사처럼 핵심 동사에 문법적으로 딸려오는 말도 대괄호 밖입니다.
+  예: answer "가고 싶어요" → "I want to [go] home."
+  예: answer "구독하기로 했어요" → "I decided to [subscribe] to this channel."
+  예: answer "연예인인 것 같아요" → "That person seems like a [celebrity]."
+  예: answer "바라보다가" → "I [gazed] at the window." (✗ "[gazed at]" — "at"은 핵심 의미가 아니다)
+  예: answer "들여다보니까" → "When I [looked] into the box." (✗ "[looked into]")
+  예: answer "마음에 걸려서" → "It [bothered] me." (✗ "[bothered me]")
+· 모든 문제의 translation에 대괄호가 반드시 하나 있어야 합니다.`;
+}
+
+const generateDetailedPrompt = (
+  words: string[],
+  difficulty: string,
+  languageName: string,
+  includeShort = false,
+  split?: SplitInfo,
+) => {
   const selectedGuide = shuffleGrammarGuide(difficultyGuide(difficulty));
   const a1Vocab = a1VocabSection(difficulty, "선생님이 입력한 단어");
   // 실측(2026-08-21, B1 120문제): short_sentence 어절 수 평균 5.88±1.05. 기존 "20~30자"
@@ -401,7 +610,9 @@ const generateDetailedPrompt = (words: string[], difficulty: string, languageNam
 주어진 단어들로 ${difficulty} 수준의 빈칸 채우기 문제를 출제하세요.
 
 📋 단어 목록 (기본형): ${words.join(', ')}
-→ 각 단어마다 정확히 1개씩, 총 ${words.length}개의 문제를 입력 순서대로 생성하세요.
+→ 각 단어마다 정확히 1개씩, 총 ${words.length}개의 문제를 입력 순서대로 생성하세요.${split ? `
+→ 같은 퀴즈의 다른 단어(참고용, 문제를 만들지 말 것): ${split.otherWords.join(', ')}
+  이 단어들로 만들 법한 장면과 겹치지 않게 하세요.` : ""}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 §1. 핵심 원칙: 자연스러움 최우선
@@ -430,6 +641,7 @@ ${goodExampleSection(difficulty)}
 [Step 3 - 문법 카테고리 분산] Step 2에서 선택한 문장의 문법 패턴을 확인하여, 문제 전체에 걸쳐 다양한 카테고리(이유, 시간, 추측, 양보, 연결 등)가 골고루 사용되도록 조정하세요.
   · 단순 종결 회피: "-아/어요", "-습니다" 같은 기본 종결 어미만으로 끝내지 마세요.
   · 관형사형 활용: 동사/형용사 어휘의 경우, 관형사형(-는/-ㄴ/-(으)ㄹ)으로 명사를 수식하는 구조도 섞어주세요.
+${hintCapRule(difficulty, words.length, split)}
 
 ⚠️ 출력에는 최종 JSON 결과만 포함하세요. Step 1~3의 사고 과정은 출력하지 마세요.
 
@@ -438,87 +650,7 @@ ${goodExampleSection(difficulty)}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ${selectedGuide}
 ${a1Vocab}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-§4. 빈칸·정답 작성 규칙
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-▶ 명사 어휘:
-  · answer = "명사 + 조사"만. 동사·형용사는 sentence에 남깁니다.
-  · sentence의 ( ) 뒤에 동사가 이어져야 합니다.
-  · 조사를 sentence에 쓰지 마세요 — 조사는 answer에 포함됩니다.
-  · 예: word "미술관" → sentence "내일 친구하고 ( ) 가요.", answer "미술관에", hint "에"
-  · 예: word "지구력" → sentence "( ) 필요해요.", answer "지구력이", hint "이/가"
-  · word가 "숫자 + 단위명사"(예: "한 통", "두 명", "세 개") 형태면 숫자는 word 자체에 포함돼
-    있어도 sentence에 남기고, ( )와 answer에는 단위명사+조사만 넣으세요 — 숫자는 셀 때마다
-    바뀌는 수량 표현이지 그 단어의 일부가 아닙니다. hint에는 "[단위 명사]+조사" 식으로 표기해
-    단위명사 어휘라는 걸 밝히세요.
-    ✗ word "한 통" → sentence "편지 ( ) 받았어요.", answer "한 통을"  ← 숫자까지 answer에 있다
-    ✓ word "한 통" → sentence "편지 한 ( ) 받았어요.", answer "통을", hint "[단위 명사]+을/를"
-
-▶ 동사/형용사 어휘:
-  · answer = "어휘 활용형 + 문법 패턴" 전체를 포함. 문법을 answer와 sentence에 쪼개지 마세요.
-  · sentence의 ( ) 뒤에 문법 요소가 남아있으면 안 됩니다. (문장 부호는 가능)
-    특히 보조용언("하다", "싶다", "있다", "되다", "보다", "좋겠다", "보이다", "만하다")을 ( ) 밖에 남기지 마세요.
-    ✗ "서로 의견을 ( ) 해요."   + answer "존중해야"       ← "해요"가 밖에 남았다
-    ✓ "서로 의견을 ( )."        + answer "존중해야 해요"
-    ✗ "가족하고 ( ) 싶어요."    + answer "시간을 보내고"   ← "싶어요"가 밖에 남았다
-    ✓ "가족하고 ( )."           + answer "시간을 보내고 싶어요"
-    ✗ "다음 주까지 ( ) 좋겠어요." + answer "돌려받았으면"  ← "좋겠어요"가 밖에 남았다
-    ✓ "다음 주까지 ( )."          + answer "돌려받았으면 좋겠어요", hint "-았/었으면 좋겠다 + 아/어요"
-  · 관형사형일 때: ( ) 바로 뒤에 수식 대상 명사가 옵니다.
-  · 예: word "오다" → sentence "하늘을 보니 비가 ( ).", answer "올 것 같아요", hint "-(으)ㄹ 것 같다 + 아/어요"
-  · 예: word "가다" → sentence "학교에 ( ) 밥 먹었어요.", answer "가기 전에", hint "-기 전에"
-  · 예: word "주요하다" → sentence "경제에 ( ) 역할을 합니다.", answer "주요한", hint "-(으)ㄴ"
-
-▶ 관용구(붙박이 목적어·조사가 있는 동사구) — 예: 침을 뱉다, 눈을 질끈 감다, 마음에 걸리다:
-  · word가 "N을/를/에/에서 (부사) V" 형태면 이 규칙을 씁니다. 그 N과 조사는 다른 명사로
-    바꿀 수 없는 관용구 자체의 일부이므로, sentence에 남기지 말고 answer에 통째로 포함합니다.
-  · answer = 관용구 전체(붙박이 목적어+조사 포함) + 문법 패턴. 위 "동사/형용사 어휘" 규칙과
-    똑같이 ( ) 뒤에 아무것도 안 남게 합니다.
-  · 예: word "침을 뱉다" → sentence "화가 많이 났지만 길에 ( ).", answer "침을 뱉지는 않았어요", hint "-지 않다 + 았/었어요"
-  · 예: word "눈을 질끈 감다" → sentence "너무 무서운 장면이 나와서 ( ).", answer "눈을 질끈 감았어요", hint "-았/었어요"
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-§5. hint 작성 규칙
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-· hint에는 설명·의미를 쓰지 말고 문법 형태만 간결하게 표기하세요.
-  **"관용구", "관용구 그대로", "관용구 + " 같은 라벨이나 "하도"·"너무" 같은 부사를 hint에
-  끼워 넣지 마세요 — 그건 설명이지 문법 형태가 아닙니다.**
-  ✗ "관용구 + -았/었다"  → ✓ "-았/었다"
-  ✗ "관용구 그대로"      → ✓ answer가 활용 안 된 원형 그대로면(예: "고개를 젓다"→"고개를 저었다"처럼
-    활용됐다면 그 활용형에 맞는 문법을) 실제 어미를 표기하세요.
-  ✗ "하도 -아/어서"      → ✓ "-아/어서" (부사 "하도"는 sentence에 남기고 hint에서 뺍니다)
-· 명사: 사용된 조사를 표기하되, **그 조사가 앞말 받침에 따라 형태가 갈리는 조사(이/가, 은/는, 을/를, (으)로, (이)라고 등)면
-  문장에 실제 쓰인 형태 하나만 쓰지 말고 반드시 두 형태를 "/"로 묶어 표기하세요** — 받침 유무와 무관한 하나의 문법
-  항목이라는 뜻입니다. 받침에 따라 갈리지 않는 조사(에, 에서, 의, 도 등)만 단일 형태로 씁니다.
-  ✗ "가" (정답이 "출장비가"라서 실제 쓰인 형태만 적음)   → ✓ "이/가"
-  ✗ "는" (정답이 "상사는")                                → ✓ "은/는"
-  ✗ "으로" (정답이 "부서로")                               → ✓ "(으)로"
-  예: "에" · "을/를" · "이/가" · "은/는" · "(으)로". 조사 없는 부사형이면 빈 문자열 "".
-· 동사/형용사 단독 활용: "-아/어요", "-기 전에", "-느라고", "-게 되다" 등.
-· 관형사형: "-(으)ㄴ", "-는", "-(으)ㄹ"
-· 복합 구성: "기본 문법 + 종결 어미" 형식.
-  **answer가 종결형(-아/어요, -습니다, -았/었어요 …)으로 끝나면 종결 어미를 " + "로 반드시 붙이세요.**
-  기본 문법만 적고 종결 어미를 빠뜨리는 것이 가장 흔한 실수입니다.
-  예: "가기로 했습니다"     → "-기로 하다 + 습니다"
-  예: "할 수 있었어요"      → "-(으)ㄹ 수 있다 + 았/었어요"
-  예: "존중해야 해요"       → "-아야/어야 하다 + 아/어요"   (✗ "-아야/어야 하다" 만 쓰면 안 됨)
-  예: "남아 있어요"         → "-아/어 있다 + 아/어요"      (✗ "-아/어 있다" 만 쓰면 안 됨)
-  예: "시간을 보내고 싶어요" → "-고 싶다 + 아/어요"         (✗ "-고 싶다" 만 쓰면 안 됨)
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-§6. 번역(translation) 규칙
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-· ( )가 아닌 answer가 들어간 완전한 문장을 ${languageName}로 자연스럽게 번역하세요.
-· 정답 단어의 핵심 의미(순수 어휘)만 대괄호 []로 감싸세요. 문법 패턴·보조 동사는 대괄호 밖에 둡니다.
-  전치사·목적어 대명사처럼 핵심 동사에 문법적으로 딸려오는 말도 대괄호 밖입니다.
-  예: answer "가고 싶어요" → "I want to [go] home."
-  예: answer "구독하기로 했어요" → "I decided to [subscribe] to this channel."
-  예: answer "연예인인 것 같아요" → "That person seems like a [celebrity]."
-  예: answer "바라보다가" → "I [gazed] at the window." (✗ "[gazed at]" — "at"은 핵심 의미가 아니다)
-  예: answer "들여다보니까" → "When I [looked] into the box." (✗ "[looked into]")
-  예: answer "마음에 걸려서" → "It [bothered] me." (✗ "[bothered me]")
-· 모든 문제의 translation에 대괄호가 반드시 하나 있어야 합니다.
+${blankRulesSection(difficulty, languageName)}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 §6-2. 단어 뜻(meaning) 규칙
@@ -541,7 +673,7 @@ ${shortSection}
   주어가 분명하면 그냥 생략하세요("이해가 안 되는지 고개를 저었어요"). 문제 전체에서 "그"·"그녀"가
   주어로 반복되지 않게 하세요.
 
-${selfCheckSection(difficulty, includeShort)}
+${selfCheckSection(difficulty, includeShort, words.length, split)}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 출력 형식 (구조화된 출력으로 강제됩니다 — 아래 필드만 채우세요)
@@ -550,8 +682,9 @@ ${selfCheckSection(difficulty, includeShort)}
   "problems": [
     {
       "word": "기본형",
+      "part_of_speech": "품사(§4)",
       "answer": "활용형 정답",
-      "sentence": "( )가 포함된 ${difficulty} 수준 문장.",
+      "sentence": "빈칸 ( )가 정확히 한 번 들어간 ${difficulty} 수준 문장.",
       "hint": "문법 형태",
       "translation": "${languageName} 번역 with [core meaning]",
       "meaning": "${languageName}로 된 단어의 짧은 뜻"${shortOutputFields}
@@ -561,7 +694,16 @@ ${selfCheckSection(difficulty, includeShort)}
 };
 
 // 가벼운 프롬프트 (Single Regeneration용)
-const generateSimplePrompt = (words: string[], difficulty: string, languageName: string, includeShort = false) => {
+// avoidHints: 같은 퀴즈의 다른 문제에서 이미 쓴 hint(피할 것).
+// base: 품질 검사에 걸려 다시 만드는 원래 문제. 동음이의어 뜻이 바뀌지 않게 문장·번역·뜻을 보여준다.
+const generateSimplePrompt = (
+  words: string[],
+  difficulty: string,
+  languageName: string,
+  includeShort = false,
+  avoidHints: string[] = [],
+  base?: { sentence: string; translation: string; meaning: string },
+) => {
   // 전체 가이드 대신 해당 레벨의 핵심 문법 리스트만 추출 (간략화)
   const fullGuide = shuffleGrammarGuide(difficultyGuide(difficulty));
   // 재생성도 학생에게 그대로 나가는 문장이다 — 여기서 통제를 빼면 "마음에 안 들어
@@ -589,25 +731,42 @@ const generateSimplePrompt = (words: string[], difficulty: string, languageName:
   const shortOutputFields = includeShort ? `,
       "short_sentence": "${shortLen}의 짧은 완성형 문장.",
       "short_translation": "${languageName} 번역"` : "";
+  const avoidSection = avoidHints.length > 0 ? `
+[피할 hint] 같은 퀴즈의 다른 문제에서 이미 쓴 hint입니다: ${avoidHints.map((h) => `"${h}"`).join(", ")}
+→ 이것들과 다른 조사·문법을 쓰세요(명사면 다른 조사나 명사에 직접 붙는 다른 문법). 단, 자연스러움이 우선입니다.
+` : "";
+  const baseSection = base ? `
+[원래 문제] 아래 문제를 같은 뜻으로 고쳐 쓰는 것입니다.
+  문장: ${base.sentence}
+  번역: ${base.translation}${base.meaning ? `
+  "${words[0]}"의 뜻: ${base.meaning}` : ""}
+→ "${words[0]}"을(를) 반드시 위와 같은 뜻으로 쓰고, 상황도 되도록 이어받으세요. 동음이의어의 다른 뜻으로 바꾸지 마세요
+  (예: 얼굴이 붓다(swell) ↔ 물을 붓다(pour)는 다른 단어입니다). 빈칸·hint 규칙은 아래를 새로 따르세요.
+` : "";
   // 가이드에서 문법 목록 부분만 간단히 사용 (줄바꿈 등으로 인해 전체 텍스트가 들어가지만, 위쪽의 긴 설명들은 제외됨)
 
   return `역할: 한국어 교육 전문가 겸 TOPIK 출제자.
 목표: 단어 "${words[0]}"을(를) 사용하여 ${difficulty} 수준의 빈칸 채우기 문제 1개 생성.
 
 [핵심 원칙] 자연스러움이 최우선입니다. 한국인이 실제로 말할 법한 문장을 만드세요.
-
+${baseSection}
 [문장 생성 순서]
-1. 먼저 "${words[0]}"을(를) 일상에서 자연스럽게 사용할 구체적 상황을 떠올리세요 (학교, 직장, 카페, 여행, 건강 등).
+1. ${base ? "위 원래 문제의 뜻과 상황을 확인하세요." : `먼저 "${words[0]}"을(를) 일상에서 자연스럽게 사용할 구체적 상황을 떠올리세요 (학교, 직장, 카페, 여행, 건강 등).`}
 2. 그 상황에 가장 자연스럽게 어울리는 문법을 아래 가이드에서 골라 문장을 완성하세요.
 → 출력에는 최종 JSON만 포함하세요.
 
 [문법 가이드 - ${difficulty}]
 ${fullGuide}
 → 위 목록에서 하나를 골라 활용하세요. 단순 종결(-아/어요)만으로 끝내지 마세요.
-${a1Vocab}
+${avoidSection}${a1Vocab}
 [빈칸·정답 규칙]
-▶ 명사: answer = "명사+조사"만. 동사는 sentence에 남깁니다. ( ) 뒤에 조사를 쓰지 마세요.
+${blankRule()}▶ 품사(part_of_speech): noun("○○적" 포함), verb, adjective, adverb, idiom(관용구), other 중 하나.
+▶ 명사: answer = "명사+조사" 또는 "명사+명사에 직접 붙는 문법"(위 목록에 있는 것만).
+  서술어 동사·형용사는 answer에 넣지 말고 sentence의 ( ) 뒤에 남깁니다. ( ) 뒤에 조사를 쓰지 마세요.
   예: word "미술관" → sentence "내일 친구하고 ( ) 가요.", answer "미술관에", hint "에"
+  명사에 직접 붙는 문법 예: ${nounGrammarShort(difficulty)}
+▶ 부사: answer = 부사만(word 그대로). 서술어는 sentence에 남기고 hint는 "".
+  예: word "자주" → sentence "저는 그 친구를 ( ) 만나요.", answer "자주", hint ""
 ▶ 동사/형용사: answer에 문법 패턴 전체 포함. sentence 빈칸 뒤에 문법 요소 없음.
   예: word "가다" → answer "가기 때문에", hint "-기 때문에"
 ▶ 관용구(N을/를/에 + (부사) + V, 예: 침을 뱉다, 눈을 질끈 감다): 그 N과 조사도 관용구의
@@ -616,8 +775,10 @@ ${a1Vocab}
 
 [길이] sentence는 ${difficulty} 기준 ${mainLen} 범위여야 합니다. 벗어나면 자연스럽게 조정하세요.
 
-[hint] 문법 형태만 간결하게. 설명·의미 금지.
-  명사: "학교에" → "에" / 동사: "먹어서" → "-아서/어서" / 복합: "가고 싶어요" → "-고 싶다 + 아/어요"
+[hint] 문법 형태만 간결하게. 설명·의미 금지. 단어 자체도 쓰지 마세요.
+  받침에 따라 갈리는 어미는 합쳐 적으세요: "갈 때" → "-(으)ㄹ 때" (✗ "가다 + -을 때")
+  명사: "학교에" → "에" / 동사: "먹어서" → "-아서/어서" / 복합: "가고 싶어요" → "-고 싶다 + 아/어요" / 부사: ""
+  받침에 따라 갈리는 조사는 두 형태를 함께 적으세요: "버스로" → "(으)로", "책을" → "을/를", "저는" → "은/는"${nounAdnominalRule(difficulty)}
 
 [translation] answer가 들어간 완전한 문장을 번역. 핵심 의미만 대괄호 [].
   예: answer "가고 싶어요" → "I want to [go]."
@@ -634,14 +795,47 @@ ${shortSection}
   "problems": [
     {
       "word": "${words[0]}",
+      "part_of_speech": "${PARTS_OF_SPEECH.join(" | ")} 중 하나",
       "answer": "...",
-      "sentence": "... ( ).",
+      "sentence": "... ( ) ...",
       "hint": "...",
       "translation": "... [core meaning] ...",
       "meaning": "${languageName}로 된 단어의 짧은 뜻"${shortOutputFields}
     }
   ]
 }`;
+};
+
+// 길이만 벗어난 문제의 문장을 늘리거나 줄이는 프롬프트. 정답·힌트·뜻은 코드가 원본을 유지한다.
+const generateLengthFixPrompt = (p: Problem, difficulty: string, languageName: string) => {
+  const range = LEVEL_SENTENCE_LENGTH[difficulty as CefrLevel] ?? LEVEL_SENTENCE_LENGTH.A1;
+  const count = countEojeol(fillBlank(p.sentence, p.answer));
+  return `한국어 ${difficulty} 빈칸 채우기 문장의 길이만 고치세요.
+
+문장: ${p.sentence}
+( )에 들어갈 정답: ${p.answer}
+"${p.word}"의 뜻: ${p.meaning ?? ""}
+번역(${languageName}): ${p.translation}
+
+지금 ( )에 정답을 넣으면 ${count}어절입니다. 목표는 ${range}입니다. ${count < sentenceLengthRange(toCefrLevel(difficulty))[0]
+    ? "누가·언제·어디서·왜 같은 짧은 정보를 빈칸에서 먼 쪽에 자연스럽게 덧붙여 늘리세요."
+    : "군더더기를 빼서 줄이세요."}
+· ( )는 그대로 정확히 한 번 두고, 정답을 문장에 쓰지 마세요.
+· ( ) 바로 뒤 어절은 바꾸지 마세요. ( )가 문장 끝이면 바로 앞 어절을 바꾸지 말고 ( )를 끝에 두세요.
+· 뜻·상황·말투는 유지하고, 덧붙이는 말은 ${difficulty} 수준의 쉬운 어휘만 쓰세요. 한국인이 실제로 말할 법해야 합니다.
+· translation은 고친 문장 전체를 ${languageName}로 번역하고, 지금 번역처럼 "${p.word}"의 핵심 의미만 대괄호 [] 한 쌍으로 감싸세요.
+${a1VocabSection(difficulty, "정답에 쓰인 단어")}
+JSON만 출력: { "sentence": "...", "translation": "..." }`;
+};
+
+const LENGTH_FIX_SCHEMA: ClaudeJsonSchemaFormat = {
+  type: "json_schema",
+  schema: {
+    type: "object",
+    properties: { sentence: { type: "string" }, translation: { type: "string" } },
+    required: ["sentence", "translation"],
+    additionalProperties: false,
+  },
 };
 
 // 프롬프트 모드 — 선생님이 쓴 자유 텍스트를 그대로 넘긴다.
@@ -651,9 +845,9 @@ ${shortSection}
 // 맥락을 일부러 흩는데, 수업 자료로 배운 단어에는 그게 독이다(기사를 읽었는데
 // 카페·쇼핑 문장이 나오는 원인). 여기서는 반대로 자료의 맥락으로 통일한다.
 //
-// §4·§5·§6·§6-2·§6-3과 출력 형식 JSON 블록은 generateDetailedPrompt에서
-// 글자 그대로 복사한 것이다. 다운스트림 파생 로직(매치업·답 입력·문장 만들기,
-// QuizPreview의 녹음 문장 생성)이 이 규칙들의 결과 형태를 전제로 하기 때문에
+// §4·§5·§6은 blankRulesSection을 같이 쓴다. §6-2·§6-3과 출력 형식 JSON 블록은
+// generateDetailedPrompt에서 글자 그대로 복사한 것이다. 다운스트림 파생 로직(매치업·답 입력·
+// 문장 만들기, QuizPreview의 녹음 문장 생성)이 이 규칙들의 결과 형태를 전제로 하기 때문에
 // 한 글자도 바꾸면 안 된다. 저쪽을 고치면 여기도 같이 고칠 것.
 const generatePromptModePrompt = (
   promptText: string,
@@ -726,6 +920,7 @@ ${goodExampleSection(difficulty)}
 
 [Step 3 - 문법 다양성] 문제 전체에서 같은 문법 패턴만 반복되지 않도록 조정하세요.
   · 단순 종결 회피: "-아/어요", "-습니다" 같은 기본 종결 어미만으로 끝내지 마세요.
+${hintCapRule(difficulty, problemCount)}
   · 단, 선생님이 특정 문법을 지정했다면 그 지정이 우선입니다.
 
 ⚠️ 출력에는 최종 JSON 결과만 포함하세요. Step 1~3의 사고 과정은 출력하지 마세요.
@@ -736,87 +931,7 @@ ${goodExampleSection(difficulty)}
 아래 목록은 참고용입니다. 아래 선생님 요청과 충돌하면 선생님 요청을 따르세요.
 ${selectedGuide}
 ${a1Vocab}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-§4. 빈칸·정답 작성 규칙
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-▶ 명사 어휘:
-  · answer = "명사 + 조사"만. 동사·형용사는 sentence에 남깁니다.
-  · sentence의 ( ) 뒤에 동사가 이어져야 합니다.
-  · 조사를 sentence에 쓰지 마세요 — 조사는 answer에 포함됩니다.
-  · 예: word "미술관" → sentence "내일 친구하고 ( ) 가요.", answer "미술관에", hint "에"
-  · 예: word "지구력" → sentence "( ) 필요해요.", answer "지구력이", hint "이/가"
-  · word가 "숫자 + 단위명사"(예: "한 통", "두 명", "세 개") 형태면 숫자는 word 자체에 포함돼
-    있어도 sentence에 남기고, ( )와 answer에는 단위명사+조사만 넣으세요 — 숫자는 셀 때마다
-    바뀌는 수량 표현이지 그 단어의 일부가 아닙니다. hint에는 "[단위 명사]+조사" 식으로 표기해
-    단위명사 어휘라는 걸 밝히세요.
-    ✗ word "한 통" → sentence "편지 ( ) 받았어요.", answer "한 통을"  ← 숫자까지 answer에 있다
-    ✓ word "한 통" → sentence "편지 한 ( ) 받았어요.", answer "통을", hint "[단위 명사]+을/를"
-
-▶ 동사/형용사 어휘:
-  · answer = "어휘 활용형 + 문법 패턴" 전체를 포함. 문법을 answer와 sentence에 쪼개지 마세요.
-  · sentence의 ( ) 뒤에 문법 요소가 남아있으면 안 됩니다. (문장 부호는 가능)
-    특히 보조용언("하다", "싶다", "있다", "되다", "보다", "좋겠다", "보이다", "만하다")을 ( ) 밖에 남기지 마세요.
-    ✗ "서로 의견을 ( ) 해요."   + answer "존중해야"       ← "해요"가 밖에 남았다
-    ✓ "서로 의견을 ( )."        + answer "존중해야 해요"
-    ✗ "가족하고 ( ) 싶어요."    + answer "시간을 보내고"   ← "싶어요"가 밖에 남았다
-    ✓ "가족하고 ( )."           + answer "시간을 보내고 싶어요"
-    ✗ "다음 주까지 ( ) 좋겠어요." + answer "돌려받았으면"  ← "좋겠어요"가 밖에 남았다
-    ✓ "다음 주까지 ( )."          + answer "돌려받았으면 좋겠어요", hint "-았/었으면 좋겠다 + 아/어요"
-  · 관형사형일 때: ( ) 바로 뒤에 수식 대상 명사가 옵니다.
-  · 예: word "오다" → sentence "하늘을 보니 비가 ( ).", answer "올 것 같아요", hint "-(으)ㄹ 것 같다 + 아/어요"
-  · 예: word "가다" → sentence "학교에 ( ) 밥 먹었어요.", answer "가기 전에", hint "-기 전에"
-  · 예: word "주요하다" → sentence "경제에 ( ) 역할을 합니다.", answer "주요한", hint "-(으)ㄴ"
-
-▶ 관용구(붙박이 목적어·조사가 있는 동사구) — 예: 침을 뱉다, 눈을 질끈 감다, 마음에 걸리다:
-  · word가 "N을/를/에/에서 (부사) V" 형태면 이 규칙을 씁니다. 그 N과 조사는 다른 명사로
-    바꿀 수 없는 관용구 자체의 일부이므로, sentence에 남기지 말고 answer에 통째로 포함합니다.
-  · answer = 관용구 전체(붙박이 목적어+조사 포함) + 문법 패턴. 위 "동사/형용사 어휘" 규칙과
-    똑같이 ( ) 뒤에 아무것도 안 남게 합니다.
-  · 예: word "침을 뱉다" → sentence "화가 많이 났지만 길에 ( ).", answer "침을 뱉지는 않았어요", hint "-지 않다 + 았/었어요"
-  · 예: word "눈을 질끈 감다" → sentence "너무 무서운 장면이 나와서 ( ).", answer "눈을 질끈 감았어요", hint "-았/었어요"
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-§5. hint 작성 규칙
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-· hint에는 설명·의미를 쓰지 말고 문법 형태만 간결하게 표기하세요.
-  **"관용구", "관용구 그대로", "관용구 + " 같은 라벨이나 "하도"·"너무" 같은 부사를 hint에
-  끼워 넣지 마세요 — 그건 설명이지 문법 형태가 아닙니다.**
-  ✗ "관용구 + -았/었다"  → ✓ "-았/었다"
-  ✗ "관용구 그대로"      → ✓ answer가 활용 안 된 원형 그대로면(예: "고개를 젓다"→"고개를 저었다"처럼
-    활용됐다면 그 활용형에 맞는 문법을) 실제 어미를 표기하세요.
-  ✗ "하도 -아/어서"      → ✓ "-아/어서" (부사 "하도"는 sentence에 남기고 hint에서 뺍니다)
-· 명사: 사용된 조사를 표기하되, **그 조사가 앞말 받침에 따라 형태가 갈리는 조사(이/가, 은/는, 을/를, (으)로, (이)라고 등)면
-  문장에 실제 쓰인 형태 하나만 쓰지 말고 반드시 두 형태를 "/"로 묶어 표기하세요** — 받침 유무와 무관한 하나의 문법
-  항목이라는 뜻입니다. 받침에 따라 갈리지 않는 조사(에, 에서, 의, 도 등)만 단일 형태로 씁니다.
-  ✗ "가" (정답이 "출장비가"라서 실제 쓰인 형태만 적음)   → ✓ "이/가"
-  ✗ "는" (정답이 "상사는")                                → ✓ "은/는"
-  ✗ "으로" (정답이 "부서로")                               → ✓ "(으)로"
-  예: "에" · "을/를" · "이/가" · "은/는" · "(으)로". 조사 없는 부사형이면 빈 문자열 "".
-· 동사/형용사 단독 활용: "-아/어요", "-기 전에", "-느라고", "-게 되다" 등.
-· 관형사형: "-(으)ㄴ", "-는", "-(으)ㄹ"
-· 복합 구성: "기본 문법 + 종결 어미" 형식.
-  **answer가 종결형(-아/어요, -습니다, -았/었어요 …)으로 끝나면 종결 어미를 " + "로 반드시 붙이세요.**
-  기본 문법만 적고 종결 어미를 빠뜨리는 것이 가장 흔한 실수입니다.
-  예: "가기로 했습니다"     → "-기로 하다 + 습니다"
-  예: "할 수 있었어요"      → "-(으)ㄹ 수 있다 + 았/었어요"
-  예: "존중해야 해요"       → "-아야/어야 하다 + 아/어요"   (✗ "-아야/어야 하다" 만 쓰면 안 됨)
-  예: "남아 있어요"         → "-아/어 있다 + 아/어요"      (✗ "-아/어 있다" 만 쓰면 안 됨)
-  예: "시간을 보내고 싶어요" → "-고 싶다 + 아/어요"         (✗ "-고 싶다" 만 쓰면 안 됨)
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-§6. 번역(translation) 규칙
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-· ( )가 아닌 answer가 들어간 완전한 문장을 ${languageName}로 자연스럽게 번역하세요.
-· 정답 단어의 핵심 의미(순수 어휘)만 대괄호 []로 감싸세요. 문법 패턴·보조 동사는 대괄호 밖에 둡니다.
-  전치사·목적어 대명사처럼 핵심 동사에 문법적으로 딸려오는 말도 대괄호 밖입니다.
-  예: answer "가고 싶어요" → "I want to [go] home."
-  예: answer "구독하기로 했어요" → "I decided to [subscribe] to this channel."
-  예: answer "연예인인 것 같아요" → "That person seems like a [celebrity]."
-  예: answer "바라보다가" → "I [gazed] at the window." (✗ "[gazed at]" — "at"은 핵심 의미가 아니다)
-  예: answer "들여다보니까" → "When I [looked] into the box." (✗ "[looked into]")
-  예: answer "마음에 걸려서" → "It [bothered] me." (✗ "[bothered me]")
-· 모든 문제의 translation에 대괄호가 반드시 하나 있어야 합니다.
+${blankRulesSection(difficulty, languageName)}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 §6-2. 단어 뜻(meaning) 규칙
@@ -839,7 +954,7 @@ ${shortSection}
   주어가 분명하면 그냥 생략하세요("이해가 안 되는지 고개를 저었어요"). 문제 전체에서 "그"·"그녀"가
   주어로 반복되지 않게 하세요.
 
-${selfCheckSection(difficulty, includeShort)}
+${selfCheckSection(difficulty, includeShort, problemCount)}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 §9. 선생님 요청
@@ -862,8 +977,9 @@ ${countSection}
   "problems": [
     {
       "word": "기본형",
+      "part_of_speech": "품사(§4)",
       "answer": "활용형 정답",
-      "sentence": "( )가 포함된 ${difficulty} 수준 문장.",
+      "sentence": "빈칸 ( )가 정확히 한 번 들어간 ${difficulty} 수준 문장.",
       "hint": "문법 형태",
       "translation": "${languageName} 번역 with [core meaning]",
       "meaning": "${languageName}로 된 단어의 짧은 뜻"${shortOutputFields}
@@ -878,7 +994,7 @@ ${countSection}
 const hasText = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
 
-const isUsableProblem = (p: Problem | null | undefined): p is Problem =>
+const isUsableProblem = <T extends Problem>(p: T | null | undefined): p is T =>
   !!p && hasText(p.word) && hasText(p.answer) && hasText(p.sentence);
 
 /** 공백 기준 어절 수. §3 "길이:" 규격과 같은 단위(measure-baseline.ts와도 동일 방식). */
@@ -928,86 +1044,489 @@ function isKoreanMeaning(meaning: string): boolean {
   return HANGUL_PATTERN.test(meaning);
 }
 
+// 요청 전체에 쓸 수 있는 시간. Edge Function은 150초 안에 응답이 없으면 504로 끊긴다(메인
+// 호출 timeout만 130초). 재생성은 이 예산에서 남은 시간 안에서만 하고, 넘기면 원본을 쓴다.
+const REQUEST_BUDGET_MS = 140_000;
+// 묶음으로 나눈 메인 호출은 요청 시작부터 여기까지만 기다린다. 8단어 묶음은 15단어(88~109초)의 절반쯤이라
+// 여유가 있고, 한 묶음이 끝없이 길어져도 단어별 채우기와 품질 검사에 시간을 남긴다.
+const BATCH_DEADLINE_MS = 95_000;
+// 빠진 단어를 하나씩 채우는 호출은 여기까지만(뒤에 품질 검사 시간을 남긴다).
+const FILL_DEADLINE_MS = 120_000;
+// 메인 호출 하나의 최대 시간(나누지 않을 때 실질 상한).
+const MAIN_TIMEOUT_MS = 130_000;
+// 1차 재생성 호출 하나의 최대 시간.
+const REGEN_TIMEOUT_MS = 60_000;
+// 2차(반복 교체) 전체의 최대 시간.
+const REPEAT_BUDGET_MS = 45_000;
+// 남은 시간이 이보다 짧으면 호출을 시작하지 않는다(어차피 끝나기 전에 끊긴다).
+const MIN_CALL_MS = 8_000;
+// 2차에서 한 번에 병렬로 돌릴 문제 수. 결과는 하나씩 다시 세어 채택한다.
+const REPEAT_WAVE_SIZE = 3;
+
+interface RegeneratedProblem {
+  problem: Problem;
+  pos: PartOfSpeech | undefined;
+}
+
 /**
- * 프롬프트 자기점검(§8 ④·⑤)만으로는 길이·문법 필수·meaning 언어 준수가 들쭉날쭉했다 —
- * 길이는 실측 두 번에서 87%·33%로 흔들렸고(2026-08-21), 문법도 ⑤ 추가 후에도 15문제 중
+ * callClaude를 timeoutMs 안에 반드시 끝낸다. callClaude의 timeoutMs는 시도 1회 기준이고 응답 본문
+ * 읽기는 포함하지 않으므로, 429/5xx 재시도까지 합친 실제 시간을 여기서 한 번 더 막는다.
+ */
+async function callClaudeWithin(
+  prompt: string,
+  options: Omit<CallClaudeOptions, "timeoutMs">,
+  timeoutMs: number,
+): Promise<ClaudeCallResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      callClaude(prompt, { ...options, timeoutMs }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new ClaudeApiError("문제 생성 시간이 초과되었습니다. 다시 시도해주세요.", null)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** 429가 아닌 4xx(잔액 부족, 잘못된 요청 등) — 다시 불러도 똑같이 실패한다. */
+const isFatalClaudeError = (error: unknown): boolean =>
+  error instanceof ClaudeApiError && error.status !== null &&
+  error.status >= 400 && error.status < 500 && error.status !== 429;
+const isRateLimitError = (error: unknown): boolean =>
+  error instanceof ClaudeApiError && error.status === 429;
+
+/** 짧은 Claude 호출 하나(JSON). 남은 시간이 모자라면 null, 실패하면 던진다. */
+async function callJson(
+  word: string,
+  prompt: string,
+  outputSchema: ClaudeJsonSchemaFormat,
+  deadlineAt: number,
+): Promise<unknown> {
+  const timeoutMs = Math.min(REGEN_TIMEOUT_MS, deadlineAt - Date.now());
+  if (timeoutMs < MIN_CALL_MS) {
+    console.warn(`[quality-check] no time left for "${word}"`);
+    return null;
+  }
+  const result = await callClaudeWithin(prompt, { maxTokens: 2000, effort: "medium", outputSchema }, timeoutMs);
+  return JSON.parse(result.text);
+}
+
+/** callJson과 같지만 실패해도 로그만 남기고 null(품질 검사용 — 원본을 쓰면 된다). */
+async function callShort(...args: Parameters<typeof callJson>): Promise<unknown> {
+  try {
+    return await callJson(...args);
+  } catch (error) {
+    console.error(`[quality-check] call failed for "${args[0]}":`, error);
+    return null;
+  }
+}
+
+/** 메인 호출(상세·프롬프트 모드·한 문제 재생성). 쓸 수 있는 문제가 하나도 없으면 던진다. */
+async function callMain(
+  prompt: string,
+  includeShort: boolean,
+  deadlineAt: number,
+  label: string,
+): Promise<RawProblem[]> {
+  const startedAt = Date.now();
+  const result = await callClaudeWithin(
+    prompt,
+    {
+      // Sonnet 5는 thinking(adaptive)이 기본으로 켜지고, thinking과 응답이 이 예산을
+      // 함께 나눠 쓴다. 예전 8192로는 15문제 JSON을 다 뽑기 전에 잘릴 수 있다.
+      // 16000을 넘기면 비스트리밍 요청이 HTTP 타임아웃 위험에 들어가므로,
+      // 스트리밍 없이 갈 수 있는 상한에 맞췄다.
+      maxTokens: 16000,
+      // effort: Sonnet 5 medium ≈ Sonnet 4.6 high. 지정 안 하면 기본 high라
+      // 불필요하게 느리고 비싸진다. low는 쓰지 말 것 — 낮은 effort에서는 지시를
+      // 곧이곧대로 따라 §2의 후보 생성 과정을 건너뛴다.
+      effort: "medium",
+      outputSchema: generateQuizOutputSchema(includeShort),
+    },
+    Math.min(MAIN_TIMEOUT_MS, deadlineAt - Date.now()),
+  );
+  const content = result.text;
+
+  // 비용·지연 기준선. Sonnet 5는 thinking도 출력 토큰으로 과금되므로 output이
+  // 입력보다 비용에 크게 기여한다($2 vs $10 per MTok, 2026-08-22 공식 문서 기준 —
+  // "인트로 할인"이 아니라 표준가다). stop_reason이 max_tokens면 잘린 것이니
+  // max_tokens를 올려야 한다.
+  console.log(
+    `[usage] ${label} ms=${Date.now() - startedAt} ` +
+      `in=${result.usage?.input_tokens} out=${result.usage?.output_tokens} ` +
+      `stop=${result.stopReason} blocks=${result.blockTypes?.join(",")}`
+  );
+
+  // 구조화된 출력(outputSchema)이 정상 동작하면 content는 이미 스키마를 따르는 JSON
+  // 문자열이라 마크다운 스트립이 필요 없다. 혹시 실패하면(예: 모델이 스키마를 못 지킨
+  // 예외적인 경우) 예전 마크다운 스트립 폴백으로 한 번 더 시도한다.
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch (_parseError) {
+    try {
+      parsed = JSON.parse(stripMarkdownJsonFence(content));
+    } catch {
+      console.error("JSON parse error:", content.substring(0, 200));
+      throw new Error("AI 응답을 JSON으로 변환할 수 없습니다. 다시 시도해주세요.");
+    }
+  }
+
+  if (!parsed.problems || parsed.problems.length === 0) {
+    throw new Error("생성된 문제가 없습니다");
+  }
+
+  // 필드 검증을 재정렬보다 먼저 한다 — 짝짓기의 p.word.trim()이 word 없는 항목에서 터진다.
+  // 일부만 망가진 응답 때문에 전체를 버리지 않도록, 못 쓰는 항목만 걸러내고 계속 간다.
+  const usableProblems: RawProblem[] = (parsed.problems as RawProblem[]).filter(isUsableProblem);
+  const droppedCount = parsed.problems.length - usableProblems.length;
+  if (droppedCount > 0) {
+    console.warn(`Dropped ${droppedCount} malformed problem(s) missing word/answer/sentence`);
+  }
+  if (usableProblems.length === 0) {
+    throw new Error("생성된 문제가 없습니다");
+  }
+  return usableProblems;
+}
+
+/** 단어 하나를 원래 문제와 같은 뜻으로 다시 만든다. 실패하면 null. */
+async function regenerateOne(
+  original: Problem,
+  originalPos: PartOfSpeech | undefined,
+  difficulty: string,
+  languageName: string,
+  avoidHints: string[],
+  deadlineAt: number,
+  fallbackHint: boolean,
+): Promise<RegeneratedProblem | null> {
+  const meaningOk = hasText(original.meaning) && !isKoreanMeaning(original.meaning);
+  const parsed = await callShort(
+    original.word,
+    generateSimplePrompt([original.word], difficulty, languageName, false, avoidHints, {
+      sentence: fillBlank(original.sentence, original.answer),
+      translation: original.translation,
+      meaning: meaningOk ? original.meaning! : "",
+    }),
+    generateQuizOutputSchema(false),
+    deadlineAt,
+  ) as { problems?: RawProblem[] } | null;
+  if (!parsed) return null;
+  const fixed = parsed.problems?.find(isUsableProblem);
+  if (!fixed) {
+    console.error(`[quality-check] regeneration returned no usable problem for "${original.word}"`);
+    return null;
+  }
+  const pos = parsePartOfSpeech(fixed.part_of_speech) ?? originalPos;
+  // 뜻은 원본이 정상이면 원본을 유지한다(매치업·short_sentence와 어긋나지 않게).
+  const fixedMeaning = hasText(fixed.meaning) && !isKoreanMeaning(fixed.meaning) ? fixed.meaning : original.meaning;
+  if (meaningOk && fixedMeaning !== original.meaning) {
+    console.log(`[quality-check] "${original.word}": 재생성 뜻 "${fixedMeaning}" 대신 원본 뜻 "${original.meaning}" 유지`);
+  }
+  return {
+    pos,
+    // short_sentence/short_translation은 재생성하지 않으므로 원본이 그대로 남는다.
+    problem: {
+      ...original,
+      answer: fixed.answer,
+      sentence: restoreBlankLogged({ ...fixed, word: original.word }).sentence,
+      hint: fallbackHint
+        ? resolveFixedHint({ ...fixed, word: original.word }, original.hint, pos)
+        : (fixed.hint ?? ""),
+      translation: fixed.translation,
+      meaning: meaningOk ? original.meaning : fixedMeaning,
+    },
+  };
+}
+
+/** 길이만 벗어난 문제의 sentence·translation만 고친다. 채택 조건에 어긋나면 null(원본 유지). */
+async function fixLengthOnly(
+  original: Problem,
+  difficulty: string,
+  languageName: string,
+  range: [number, number],
+  deadlineAt: number,
+): Promise<Problem | null> {
+  const parsed = await callShort(
+    original.word,
+    generateLengthFixPrompt(original, difficulty, languageName),
+    LENGTH_FIX_SCHEMA,
+    deadlineAt,
+  ) as { sentence?: unknown; translation?: unknown } | null;
+  if (!parsed || !hasText(parsed.sentence) || !hasText(parsed.translation)) return null;
+  const fixed = { sentence: normalizeBlank(parsed.sentence.trim()), translation: parsed.translation };
+  const reason = rejectLengthFix(original, fixed, range);
+  console.log(
+    `[length-fix] "${original.word}": "${original.sentence}"→"${fixed.sentence}" ${reason ? `거절(${reason})` : "채택"}`
+  );
+  return reason ? null : { ...original, ...fixed };
+}
+
+/** 빈칸을 정확히 하나로 맞춘다(restoreBlank). 복원했거나 못 했으면 로그를 남긴다. */
+function restoreBlankLogged<T extends { word: string; answer: string; sentence: string }>(p: T): T {
+  const restored = restoreBlank(p);
+  if (!restored) {
+    console.error(`[blank-check] "${p.word}": 빈칸을 복원할 수 없음 (answer "${p.answer}", sentence "${p.sentence}")`);
+    return p;
+  }
+  if (restored.sentence !== p.sentence) {
+    console.warn(`[blank-check] "${p.word}": 빈칸 복원 "${p.sentence}"→"${restored.sentence}"`);
+  }
+  return restored;
+}
+
+/** 결정적 보정(서술어를 sentence로 이동) + hint 정규화를 적용한 새 객체를 돌려준다. */
+function repairAndNormalize(p: Problem, pos: PartOfSpeech | undefined): Problem {
+  const issue = structureIssue(p, pos);
+  const repaired = issue ? repairStructure(p, pos) : null;
+  if (repaired) {
+    // 완성 문장은 그대로라 번역문 자체는 맞지만, 대괄호가 옮겨진 서술어까지 감싸고 있거나
+    // 다른 말을 감싸고 있을 수 있다.
+    console.warn(
+      `[structure-repair] "${p.word}" (${issue}): answer "${p.answer}"→"${repaired.answer}", ` +
+        `hint "${p.hint}"→"${repaired.hint}", sentence "${p.sentence}"→"${repaired.sentence}" — ` +
+        `번역 대괄호 확인 필요: "${p.translation}"`
+    );
+  }
+  const base = repaired ?? p;
+  return { ...base, hint: normalizeHint(base.word, base.answer, base.hint ?? "", pos) };
+}
+
+/**
+ * 프롬프트 자기점검(§8)만으로는 길이·문법 필수·meaning 언어 준수가 들쭉날쭉했다 —
+ * 길이는 실측 두 번에서 87%·33%로 흔들렸고(2026-08-21), 문법도 점검 추가 후에도 15문제 중
  * 2~3개꼴로 bare 종결어미가 나왔고(2026-08-22), meaning도 관용구 위주로 20개 중 6개가
  * 한국어로 새 나갔다(2026-08-22, §6-2 위반). 프롬프트 텍스트는 "선호"일 뿐 보장이 아니라서,
- * 셋 중 하나라도 걸리는 문제만 프로그램적으로 골라 가벼운 프롬프트(generateSimplePrompt,
- * 길이·문법·meaning 지시 다 있음)로 그 단어만 다시 생성한다. 재시도는 문제당 1회만 — 그래도
- * 안 고쳐지면 그 결과를 그대로 두고 로그만 남긴다(무한 재시도로 지연·비용을 키우지 않기 위해).
+ * 걸리는 문제만 프로그램적으로 골라 고친다. AI 호출은 문제당 1회만 — 그래도 안 고쳐지면
+ * 결정적 보정까지만 하고 로그를 남긴다.
+ * - 길이만 벗어남: 문장만 늘리거나 줄인다(fixLengthOnly). 정답·힌트·뜻은 원본 그대로.
+ * - 그 밖의 문제(빈칸·hint·meaning·구조·반복): 원래 문제와 같은 뜻으로 다시 만든다(regenerateOne).
+ *
+ * 순서: 빈칸 복원 → hint 정규화 → 1차(길이 외 문제 재생성 + 반복과 무관한 길이 수정, 병렬) →
+ * 결정적 보정·정규화 → 2차(같은 hint 상한 초과: 1차 결과를 원본으로 되돌리거나, 아직 AI를 안 쓴
+ * 문제를 교체) → 남은 길이 수정. 1차로 반복이 줄 수 있어 반복은 나중에 센다. deadlineAt을 넘지 않는다.
  */
 async function fixLowQualityProblems(
   problems: Problem[],
+  posById: Map<string, PartOfSpeech | undefined>,
   difficulty: string,
   languageName: string,
+  options: { deadlineAt: number; checkRepeats: boolean },
 ): Promise<void> {
   const level = CEFR_LEVELS.includes(difficulty as CefrLevel) ? (difficulty as CefrLevel) : "A1";
-  const [lenMin, lenMax] = sentenceLengthRange(level);
+  const targetRange = sentenceLengthRange(level);
+  const checkRange = tolerantRange(targetRange); // 검사는 목표보다 1어절 느슨하다.
   const checkGrammar = level !== "A1"; // A1은 문법이 "필수"가 아니다(selfCheckSection과 동일 기준).
 
+  const lengthDev = (p: Problem) =>
+    lengthDeviation(countEojeol(fillBlank(p.sentence, p.answer)), checkRange);
+  const isBare = (p: Problem) => checkGrammar && isBareEndingHint(p.hint);
+  // 다시 만들지 않고 두기로 한 단독 종결어미 문제들(MAX_BARE_ENDINGS까지).
+  const allowedBare = new Set<number>();
+  const bareOk = (idx: number) => allowedBare.has(idx) || allowedBare.size < MAX_BARE_ENDINGS;
+  const toCandidate = (p: Problem, pos: PartOfSpeech | undefined, allowBareEnding: boolean) => ({
+    hint: p.hint,
+    emptyHintOk: isAdverbItem(p.word, p.answer, pos),
+    lengthDev: lengthDev(p),
+    blankOk: blankCount(p.sentence) === 1,
+    problems: Number(structureIssue(p, pos) !== null) +
+      Number(hasDescriptiveLabel(p.hint) || (!allowBareEnding && isBare(p))) +
+      Number(isKoreanMeaning(p.meaning ?? "")) + Number(!/\[[^\]]+\]/.test(p.translation ?? "")),
+  });
+
+  // 빈칸이 없으면 아래 길이·구조·반복 검사가 모두 엉뚱한 문장을 보므로 맨 먼저 복원한다.
+  problems.forEach((p, idx) => {
+    problems[idx] = restoreBlankLogged(p);
+  });
+  normalizeProblemHints(problems, posById);
+
+  // ── 1차: 빈칸·길이·문법·meaning·구조 ──
+  const cap = repeatHintCap(level, problems.length);
+  // 다른 결함이 없는 단독 종결어미 문제는 앞에서부터 허용 개수까지 그대로 둔다(길이는 따로 고친다).
+  problems.forEach((p, idx) => {
+    const otherFlaw = blankCount(p.sentence) !== 1 || hasDescriptiveLabel(p.hint) ||
+      isKoreanMeaning(p.meaning ?? "") || structureIssue(p, posById.get(p.id)) !== null;
+    if (isBare(p) && !otherFlaw && allowedBare.size < MAX_BARE_ENDINGS) allowedBare.add(idx);
+  });
   const flagged = problems
-    .map((p, idx) => {
-      const count = countEojeol(fillBlank(p.sentence, p.answer));
-      const lengthBad = count < lenMin || count > lenMax;
-      const grammarBad = (checkGrammar && isBareEndingHint(p.hint)) || hasDescriptiveLabel(p.hint);
-      const meaningBad = isKoreanMeaning(p.meaning);
-      return { idx, lengthBad, grammarBad, meaningBad };
-    })
-    .filter(({ lengthBad, grammarBad, meaningBad }) => lengthBad || grammarBad || meaningBad);
+    .map((p, idx) => ({
+      idx,
+      blankBad: blankCount(p.sentence) !== 1,
+      lengthBad: lengthDev(p) > 0,
+      grammarBad: hasDescriptiveLabel(p.hint) || (isBare(p) && !allowedBare.has(idx)),
+      meaningBad: isKoreanMeaning(p.meaning ?? ""),
+      structureBad: structureIssue(p, posById.get(p.id)) !== null,
+    }))
+    .filter((f) => f.blankBad || f.lengthBad || f.grammarBad || f.meaningBad || f.structureBad);
+  const isLengthOnly = (f: (typeof flagged)[number]) =>
+    !f.blankBad && !f.grammarBad && !f.meaningBad && !f.structureBad;
+  const toRegenerate = flagged.filter((f) => !isLengthOnly(f)).map((f) => f.idx);
+  // 길이만 문제여도 같은 hint 상한을 넘긴 문제는 2차에서 새로 만들 수 있게 남겨 둔다.
+  const initialExcess = new Set(options.checkRepeats ? findRepeatExcess(problems.map((p) => p.hint), cap) : []);
+  const lengthOnly = flagged.filter((f) => isLengthOnly(f)).map((f) => f.idx);
+  const lengthNow = lengthOnly.filter((idx) => !initialExcess.has(idx));
+  const attempted = new Set([...toRegenerate, ...lengthNow]);
+  // 1차에서 새로 만든 문제의 원본(보정·정규화한 것). 2차에서 되돌릴 때 쓴다.
+  const replaced = new Map<number, RegeneratedProblem>();
 
-  if (flagged.length === 0) return;
+  const fixLengths = (indices: number[]) =>
+    Promise.all(indices.map(async (idx) => {
+      const fixed = await fixLengthOnly(problems[idx], difficulty, languageName, targetRange, options.deadlineAt);
+      if (fixed) problems[idx] = fixed;
+    }));
 
-  console.warn(
-    `[quality-check] ${flagged.length}/${problems.length} problem(s) flagged ` +
-      `(length=${flagged.filter((f) => f.lengthBad).length}, grammar=${flagged.filter((f) => f.grammarBad).length}, ` +
-      `meaning=${flagged.filter((f) => f.meaningBad).length}) — regenerating those words`
-  );
+  if (flagged.length > 0) {
+    console.warn(
+      `[quality-check] ${flagged.length}/${problems.length} problem(s) flagged ` +
+        `(blank=${flagged.filter((f) => f.blankBad).length}, length=${flagged.filter((f) => f.lengthBad).length}, grammar=${flagged.filter((f) => f.grammarBad).length}, ` +
+        `meaning=${flagged.filter((f) => f.meaningBad).length}, structure=${flagged.filter((f) => f.structureBad).length}) ` +
+        `— regenerate ${toRegenerate.length}, length-fix ${lengthNow.length}`
+    );
 
-  await Promise.all(
-    flagged.map(async ({ idx }) => {
-      const original = problems[idx];
-      try {
-        const fixPrompt = generateSimplePrompt([original.word], difficulty, languageName, false);
-        const fixResult = await callClaude(fixPrompt, {
-          maxTokens: 2000,
-          effort: "medium",
-          timeoutMs: 60000,
-          outputSchema: generateQuizOutputSchema(false),
-        });
-        const fixParsed = JSON.parse(fixResult.text);
-        const fixed = (fixParsed.problems as Problem[] | undefined)?.find(isUsableProblem);
-        if (!fixed) {
-          console.error(`[quality-check] regeneration returned no usable problem for "${original.word}"`);
-          return;
-        }
-        const before = countEojeol(fillBlank(original.sentence, original.answer));
-        const after = countEojeol(fillBlank(fixed.sentence, fixed.answer));
-        console.log(
-          `[quality-check] "${original.word}": ${before}어절→${after}어절, hint "${original.hint}"→"${fixed.hint}"`
+    // 다른 문제들이 이미 상한까지 쓴 hint는 피하게 한다. 함께 재생성되는 문제의 hint도 센다 —
+    // 예전엔 빼고 세어서, 많은 문제를 병렬로 다시 만들면 서로 같은 조사로 몰렸다(run3 4회 이/가 3번).
+    const startHints = problems.map((p) => p.hint);
+    const avoidFor = (idx: number) => {
+      if (!options.checkRepeats) return [];
+      const others = startHints.filter((_, i) => i !== idx);
+      const counts = countHints(others);
+      return [...new Map(
+        others.filter((h) => (counts.get(hintKey(h)) ?? 0) >= cap).map((h) => [hintKey(h), h]),
+      ).values()];
+    };
+
+    await Promise.all([
+      fixLengths(lengthNow),
+      ...toRegenerate.map(async (idx) => {
+        const original = problems[idx];
+        const originalPos = posById.get(original.id);
+        const regenerated = await regenerateOne(
+          original, originalPos, difficulty, languageName, avoidFor(idx), options.deadlineAt, true,
         );
-        // meaning은 이번 재생성이 원래 안 걸린 항목(길이/문법만 걸린 경우)도 함께
-        // 새로 나온다 — generateSimplePrompt가 §6-2를 안 지키면 여기서 한국어로
-        // 샐 수 있으니, 병합 직전에 다시 한 번 검증한다(원본 meaning은 최초
-        // isKoreanMeaning 통과분이라 항상 안전한 폴백).
-        const fixedMeaning = fixed.meaning && !isKoreanMeaning(fixed.meaning) ? fixed.meaning : original.meaning;
-        problems[idx] = {
-          ...original,
-          answer: fixed.answer,
-          sentence: fixed.sentence,
-          hint: fixed.hint || original.hint,
-          translation: fixed.translation,
-          meaning: fixedMeaning,
-        };
-      } catch (error) {
-        console.error(`[quality-check] regeneration failed for "${original.word}":`, error);
+        if (!regenerated) return;
+        const { pos } = regenerated;
+        const fixed = repairAndNormalize(regenerated.problem, pos);
+        const repairedOriginal = repairAndNormalize(original, originalPos);
+        const better = isBetterRegeneration(
+          toCandidate(original, originalPos, false), toCandidate(repairedOriginal, originalPos, false),
+          toCandidate(fixed, pos, bareOk(idx)),
+        );
+        console.log(
+          `[quality-check] "${original.word}": ${countEojeol(fillBlank(original.sentence, original.answer))}어절→` +
+            `${countEojeol(fillBlank(fixed.sentence, fixed.answer))}어절, answer "${original.answer}"→"${fixed.answer}", ` +
+            `hint "${original.hint}"→"${fixed.hint}" ${better ? "채택" : "원본 유지(나아지지 않음)"}`
+        );
+        if (!better) return;
+        if (isBare(fixed)) allowedBare.add(idx);
+        problems[idx] = fixed;
+        posById.set(fixed.id, pos);
+        replaced.set(idx, { problem: repairedOriginal, pos: originalPos });
+      }),
+    ]);
+  }
+
+  // ── 결정적 보정 + 정규화 ──
+  problems.forEach((p, idx) => {
+    const pos = posById.get(p.id);
+    const result = repairAndNormalize(p, pos);
+    problems[idx] = result;
+    const remaining = structureIssue(result, pos);
+    if (remaining) {
+      const missing = isAdverbItem(result.word, result.answer, pos) && !result.answer.includes(result.word.trim());
+      console.error(
+        `[quality-check] 구조 문제 남음 "${result.word}" (${remaining}${missing ? ", answer에 단어가 없음" : ""}): ` +
+          `answer "${result.answer}", hint "${result.hint}", sentence "${result.sentence}" — 선생님 확인 필요`
+      );
+    }
+  });
+
+  // ── 2차: 같은 hint 반복 ──
+  if (options.checkRepeats) {
+    await reduceRepeats();
+  }
+  // 2차를 위해 남겨 뒀지만 교체 대상이 안 된, 길이만 벗어난 문제.
+  const lengthLater = lengthOnly.filter((idx) => !attempted.has(idx) && lengthDev(problems[idx]) > 0);
+  lengthLater.forEach((idx) => attempted.add(idx));
+  await fixLengths(lengthLater);
+
+  async function reduceRepeats(): Promise<void> {
+    const hints = () => problems.map((p) => p.hint);
+
+    // 먼저 AI 없이: 1차에서 새로 만들어 상한을 넘긴 문제는 원본이 멀쩡하면 되돌린다(뒤의 것부터).
+    // 단독 종결어미(-았/었어요)는 문제 자체는 성립하므로, 멀쩡한 다른 문제까지 새로 만드는 것보다 낫다.
+    for (const idx of [...replaced.keys()].sort((a, b) => b - a)) {
+      const { problem: before, pos } = replaced.get(idx)!;
+      const current = problems[idx];
+      const reason = rejectRepeatReplacement(
+        hints(), idx, cap, toCandidate(current, posById.get(current.id), true), toCandidate(before, pos, true),
+      );
+      if (reason) continue;
+      console.log(`[repeat-check] "${current.word}": hint "${current.hint}"→원본 "${before.hint}"로 되돌림`);
+      problems[idx] = before;
+      posById.set(before.id, pos);
+    }
+
+    const targets = findRepeatExcess(hints(), cap, attempted);
+    targets.forEach((idx) => attempted.add(idx));
+    const repeatDeadline = Math.min(options.deadlineAt, Date.now() + REPEAT_BUDGET_MS);
+    if (targets.length > 0) {
+      console.warn(
+        `[repeat-check] 같은 hint ${cap}번 초과 — ${targets.map((i) => `"${problems[i].word}"(${problems[i].hint})`).join(", ")} 교체 시도`
+      );
+    }
+
+    for (let start = 0; start < targets.length; start += REPEAT_WAVE_SIZE) {
+      if (repeatDeadline - Date.now() < MIN_CALL_MS) {
+        console.warn(`[repeat-check] 시간 한도 — 남은 ${targets.length - start}개는 원본 유지`);
+        break;
       }
-    })
-  );
+      // 앞 묶음의 채택 결과까지 반영된 목록을 피하게 한다.
+      const usedHints = [...countHints(hints()).entries()].sort((a, b) => b[1] - a[1]);
+      const avoid = usedHints.map(([key]) => problems.find((p) => hintKey(p.hint) === key)!.hint);
+      const wave = targets.slice(start, start + REPEAT_WAVE_SIZE);
+      const results = await Promise.all(
+        wave.map((idx) =>
+          regenerateOne(
+            problems[idx], posById.get(problems[idx].id), difficulty, languageName, avoid, repeatDeadline, false,
+          )
+        ),
+      );
+      // 채택은 하나씩 — 같은 묶음의 결과끼리 같은 문법으로 몰려도 상한에서 걸러진다.
+      results.forEach((regenerated, k) => {
+        if (!regenerated) return;
+        const idx = wave[k];
+        const original = problems[idx];
+        const candidate = repairAndNormalize(regenerated.problem, regenerated.pos);
+        const reason = rejectRepeatReplacement(
+          hints(), idx, cap,
+          toCandidate(original, posById.get(original.id), bareOk(idx)),
+          toCandidate(candidate, regenerated.pos, bareOk(idx)),
+        );
+        console.log(
+          `[repeat-check] "${original.word}": hint "${original.hint}"→"${candidate.hint}" ${reason ? `거절(${reason})` : "채택"}`
+        );
+        if (reason) return;
+        problems[idx] = candidate;
+        posById.set(candidate.id, regenerated.pos);
+      });
+    }
+
+    const leftover = findRepeatExcess(hints(), cap);
+    if (leftover.length > 0) {
+      console.warn(
+        `[repeat-check] 남은 초과 hint: ${leftover.map((i) => `"${problems[i].word}"(${problems[i].hint})`).join(", ")}`
+      );
+    }
+  }
 }
 
 serve(async (req) => {
   console.log("Request received:", req.method, req.url); // Log every request
+  const requestStartedAt = Date.now();
 
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders });
@@ -1156,137 +1675,85 @@ serve(async (req) => {
 
     // 빈칸 채우기 문제 배열 초기화
     let problems: Problem[] = [];
+    // 단어 뜻의 출처. 빈칸이 없어 제외된 문제의 뜻까지 포함한다.
+    let meaningSource: Problem[] = [];
+    // 끝내 만들지 못한 입력 단어(뜻이 없어 매치업·답 입력 등에도 낼 수 없다).
+    let missingWords: string[] = [];
 
     // skipFillBlank가 false일 때만 빈칸 채우기 생성
     if (!skipFillBlank) {
-      // 프롬프트 모드가 최우선(입력 단어 배열 자체가 없어 나머지 두 빌더를 쓸 수 없다).
-      // 그 다음 regenerateSingle이 true이면 가벼운 프롬프트 사용
-      const prompt = isPromptMode
-        ? generatePromptModePrompt(promptText, problemCount, difficulty, languageName, includeShortDetailed)
-        : regenerateSingle
-        ? generateSimplePrompt(words, difficulty, languageName, isB1Plus)
-        : generateDetailedPrompt(words, difficulty, languageName, includeShortDetailed);
-
       console.log(
         isPromptMode
           ? `Generating quiz using Claude in prompt mode (problemCount=${problemCount ?? "auto"}) at ${difficulty} level`
           : `Generating quiz using Claude for ${words.length} words at ${difficulty} level`
       );
 
-      // 재생성(단어 1개)은 isB1Plus, 상세/프롬프트 모드는 includeShortDetailed로 short_sentence
-      // 유무가 갈린다 — 위에서 실제로 고른 프롬프트 빌더와 같은 조건이어야 스키마가 맞는다.
-      const includeShortForSchema = isPromptMode
-        ? includeShortDetailed
-        : regenerateSingle
-        ? isB1Plus
-        : includeShortDetailed;
+      const deadlineAt = requestStartedAt + REQUEST_BUDGET_MS;
+      const usageLabel = (count: number, batch = "") =>
+        `mode=${isPromptMode ? "prompt" : "words"} difficulty=${difficulty} words=${count}${batch}`;
 
-      const startedAt = Date.now();
-      let result;
+      let validProblems: RawProblem[];
+      let skipAiChecks = false;
       try {
-        result = await callClaude(prompt, {
-          // Sonnet 5는 thinking(adaptive)이 기본으로 켜지고, thinking과 응답이 이 예산을
-          // 함께 나눠 쓴다. 예전 8192로는 15문제 JSON을 다 뽑기 전에 잘릴 수 있다.
-          // 16000을 넘기면 비스트리밍 요청이 HTTP 타임아웃 위험에 들어가므로,
-          // 스트리밍 없이 갈 수 있는 상한에 맞췄다.
-          maxTokens: 16000,
-          // effort: Sonnet 5 medium ≈ Sonnet 4.6 high. 지정 안 하면 기본 high라
-          // 불필요하게 느리고 비싸진다. low는 쓰지 말 것 — 낮은 effort에서는 지시를
-          // 곧이곧대로 따라 §2의 후보 생성 과정을 건너뛴다.
-          effort: "medium",
-          timeoutMs: 130000,
-          outputSchema: generateQuizOutputSchema(includeShortForSchema),
-        });
+        if (isPromptMode) {
+          // 프롬프트 모드는 기준이 될 입력 단어 배열이 없다. AI가 준 순서를 그대로 쓴다.
+          validProblems = await callMain(
+            generatePromptModePrompt(promptText, problemCount, difficulty, languageName, includeShortDetailed),
+            includeShortDetailed, deadlineAt, usageLabel(words.length),
+          );
+        } else if (regenerateSingle) {
+          // 한 문제 재생성은 가벼운 프롬프트를 쓴다. short_sentence 유무는 프롬프트와 스키마가 같아야 한다.
+          validProblems = matchProblems(
+            words,
+            await callMain(
+              generateSimplePrompt(words, difficulty, languageName, isB1Plus), isB1Plus, deadlineAt, usageLabel(words.length),
+            ),
+          ).filter((p): p is RawProblem => p !== null);
+        } else {
+          const batchCount = splitWords(words).length;
+          const batchDeadlineAt = batchCount > 1 ? requestStartedAt + BATCH_DEADLINE_MS : deadlineAt;
+          const result = await generateInBatches<RawProblem>(words, {
+            callBatch: (chunk, otherWords, index) =>
+              callMain(
+                generateDetailedPrompt(
+                  chunk, difficulty, languageName, includeShortDetailed,
+                  otherWords.length > 0 ? { total: words.length, otherWords } : undefined,
+                ),
+                includeShortDetailed, batchDeadlineAt, usageLabel(chunk.length, ` batch=${index + 1}/${batchCount}`),
+              ),
+            fillWord: async (word, made) => {
+              const counts = countHints(made.map((p) => p.hint ?? ""));
+              const cap = repeatHintCap(difficulty, words.length);
+              const avoid = made.map((p) => p.hint ?? "").filter((h) => (counts.get(hintKey(h)) ?? 0) >= cap);
+              const parsed = await callJson(
+                word,
+                generateSimplePrompt([word], difficulty, languageName, includeShortDetailed, [...new Set(avoid)]),
+                generateQuizOutputSchema(includeShortDetailed),
+                requestStartedAt + FILL_DEADLINE_MS,
+              ) as { problems?: RawProblem[] } | null;
+              return parsed?.problems?.find(isUsableProblem) ?? null;
+            },
+            isFatal: isFatalClaudeError,
+            isRateLimit: isRateLimitError,
+          });
+          validProblems = result.problems;
+          missingWords = result.missing;
+          // 잔액 부족 등으로 더 불러도 소용없으면 품질 검사도 AI 없이(결정적 보정만) 한다.
+          skipAiChecks = result.fatal;
+        }
       } catch (error) {
-        if (error instanceof ClaudeApiError && error.status === 429) {
+        if (isRateLimitError(error)) {
           return new Response(
-            JSON.stringify({ error: error.message }),
+            JSON.stringify({ error: (error as ClaudeApiError).message }),
             { status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" } }
           );
         }
         throw error;
       }
 
-      const content = result.text;
-
-      // 비용·지연 기준선. Sonnet 5는 thinking도 출력 토큰으로 과금되므로 output이
-      // 입력보다 비용에 크게 기여한다($2 vs $10 per MTok, 2026-08-22 공식 문서 기준 —
-      // "인트로 할인"이 아니라 표준가다). stop_reason이 max_tokens면 잘린 것이니
-      // max_tokens를 올려야 한다.
-      console.log(
-        `[usage] mode=${isPromptMode ? "prompt" : "words"} difficulty=${difficulty} ` +
-          `words=${words.length} ms=${Date.now() - startedAt} ` +
-          `in=${result.usage?.input_tokens} out=${result.usage?.output_tokens} ` +
-          `stop=${result.stopReason} blocks=${result.blockTypes?.join(",")}`
-      );
-
-      // 구조화된 출력(outputSchema)이 정상 동작하면 content는 이미 스키마를 따르는 JSON
-      // 문자열이라 마크다운 스트립이 필요 없다. 혹시 실패하면(예: 모델이 스키마를 못 지킨
-      // 예외적인 경우) 예전 마크다운 스트립 폴백으로 한 번 더 시도한다.
-      let parsed;
-      try {
-        parsed = JSON.parse(content);
-      } catch (_parseError) {
-        try {
-          parsed = JSON.parse(stripMarkdownJsonFence(content));
-        } catch {
-          console.error("JSON parse error:", content.substring(0, 200));
-          throw new Error("AI 응답을 JSON으로 변환할 수 없습니다. 다시 시도해주세요.");
-        }
-      }
-
-      if (!parsed.problems || parsed.problems.length === 0) {
-        throw new Error("생성된 문제가 없습니다");
-      }
-
-      // 필드 검증을 재정렬보다 먼저 한다 — 아래 p.word.trim()이 word 없는 항목에서 터진다.
-      // 일부만 망가진 응답 때문에 전체를 버리지 않도록, 못 쓰는 항목만 걸러내고 계속 간다.
-      const usableProblems: Problem[] = (parsed.problems as Problem[]).filter(isUsableProblem);
-      const droppedCount = parsed.problems.length - usableProblems.length;
-      if (droppedCount > 0) {
-        console.warn(`Dropped ${droppedCount} malformed problem(s) missing word/answer/sentence`);
-      }
-      if (usableProblems.length === 0) {
-        throw new Error("생성된 문제가 없습니다");
-      }
-
-      let validProblems: Problem[];
-
-      if (isPromptMode) {
-        // 프롬프트 모드는 기준이 될 입력 단어 배열이 없다. AI가 준 순서를 그대로 쓴다.
-        validProblems = usableProblems;
-      } else {
-        // Keep problems in original order (same as input words)
-        const orderedProblems: (Problem | null)[] = [];
-        const availableProblems: Problem[] = [...usableProblems];
-
-        for (const word of words) {
-          const matchIndex = availableProblems.findIndex((p: Problem) => p.word.trim() === word.trim());
-          if (matchIndex !== -1) {
-            orderedProblems.push(availableProblems[matchIndex]);
-            availableProblems.splice(matchIndex, 1);
-          } else {
-            orderedProblems.push(null);
-          }
-        }
-
-        // Fill any unmatched slots with remaining problems
-        for (let i = 0; i < orderedProblems.length; i++) {
-          if (orderedProblems[i] === null) {
-            if (availableProblems.length > 0) {
-              const shifted = availableProblems.shift();
-              if (shifted) {
-                orderedProblems[i] = shifted;
-              }
-            }
-          }
-        }
-
-        // Filter out any remaining nulls
-        validProblems = orderedProblems.filter((p): p is Problem => p !== null);
-      }
-
-      problems = validProblems.map((p: Problem, index: number) => ({
+      // part_of_speech는 여기서 일부러 옮기지 않는다 — 클라이언트가 문제 객체를 통째로
+      // 퀴즈에 저장하므로(QuizPreview) 응답에 실리면 DB까지 들어간다. 아래 posById로만 쓴다.
+      problems = validProblems.map((p, index) => ({
         id: `problem-${Date.now()}-${index}`,
         word: p.word,
         answer: p.answer,
@@ -1299,7 +1766,26 @@ serve(async (req) => {
         short_translation: p.short_translation,
       }));
 
-      await fixLowQualityProblems(problems, difficulty, languageName);
+      const posById = new Map<string, PartOfSpeech | undefined>(
+        problems.map((p, i) => [p.id, parsePartOfSpeech(validProblems[i].part_of_speech)]),
+      );
+      await fixLowQualityProblems(problems, posById, difficulty, languageName, {
+        deadlineAt: skipAiChecks ? 0 : deadlineAt,
+        checkRepeats: !regenerateSingle,
+      });
+
+      // 끝까지 빈칸이 없는 문제는 정답이 문장에 그대로 보이거나 답할 자리가 없어 학생에게 낼 수
+      // 없다. 빈칸 문제에서만 빼고, 단어 뜻은 meaningByWord에 남겨 매치업·답 입력 등은 유지한다.
+      meaningSource = problems;
+      problems = problems.filter((p) => blankCount(p.sentence) === 1);
+      if (problems.length < meaningSource.length) {
+        const dropped = meaningSource.filter((p) => blankCount(p.sentence) !== 1).map((p) => p.word);
+        console.error(`[blank-check] 빈칸이 없는 문제 ${dropped.length}개 제외: ${dropped.join(", ")}`);
+      }
+      // 한 문제 재생성에서 빈 배열을 주면 클라이언트가 problems[0]에서 깨진다 — 오류로 알린다.
+      if (problems.length === 0) {
+        throw new Error("빈칸이 있는 문제를 만들지 못했어요. 다시 시도해 주세요.");
+      }
 
       console.log(`Successfully generated ${problems.length} fill-blank problems`);
     } else {
@@ -1317,14 +1803,22 @@ serve(async (req) => {
 
     // 단어별 뜻 맵 (빈칸 생성 결과에서 추출) — 문장 만들기/매치업 뜻 칸에 재사용
     const meaningByWord = new Map<string, string>(
-      problems.map((p) => [p.word.trim(), p.meaning || ""])
+      meaningSource.map((p) => [p.word.trim(), p.meaning || ""])
     );
 
     // 파생 유형(문장 만들기·매치업·답 입력)이 돌릴 단어 목록.
     // 프롬프트 모드는 입력 단어 배열이 없다(선생님 글을 파싱하지 않는다).
     // 그래서 AI가 실제로 뽑아낸 단어, 즉 빈칸 문제의 word를 단어 목록으로 쓴다.
     // words 모드는 지금까지처럼 입력 순서 그대로.
-    const derivedWords = isPromptMode ? problems.map((p) => p.word) : words;
+    const leftOut = [...missingWords];
+    const derivedWords = isPromptMode
+      ? meaningSource.map((p) => p.word)
+      : words.filter((word) => {
+        // 같은 단어를 두 번 입력했으면 빠진 횟수만큼만 뺀다.
+        const at = leftOut.indexOf(word);
+        if (at !== -1) leftOut.splice(at, 1);
+        return at === -1;
+      });
 
     // 문장 만들기 퀴즈 생성 (AI 호출 불필요 - 단어 목록만 반환)
     if (sentenceMakingEnabled && !regenerateSingle) {

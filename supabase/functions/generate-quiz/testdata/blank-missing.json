@@ -1,0 +1,17 @@
+[
+  {"word":"걸음걸이","part_of_speech":"noun","answer":"걸음걸이가","sentence":"요즘 할아버지는 다리가 아프신지 걸음걸이가 많이 이상해지신 것 같아요.","hint":"이/가"},
+  {"word":"근육","part_of_speech":"noun","answer":"근육이","sentence":"요즘 매일 헬스장에서 운동했더니 팔에 근육이 많이 생겼어요.","hint":"이/가"},
+  {"word":"뒤꿈치","part_of_speech":"noun","answer":"뒤꿈치에","sentence":"새로 산 구두를 신고 하루 종일 걸었더니 뒤꿈치에 상처가 났어요.","hint":"에"},
+  {"word":"발가락","part_of_speech":"noun","answer":"발가락을","sentence":"어제 축구를 하다가 발가락을 심하게 다쳐서 병원에 갔어요.","hint":"을/를"},
+  {"word":"불규칙적","part_of_speech":"noun","answer":"불규칙적인","sentence":"생활 습관이 불규칙적인 사람은 아무래도 건강이 나빠지기 쉽대요.","hint":"이다 + -(으)ㄴ"},
+  {"word":"순서","part_of_speech":"noun","answer":"순서를","sentence":"사람이 많은 병원에서는 번호표를 뽑고 자기 순서를 기다려야 해요.","hint":"을/를"},
+  {"word":"시력","part_of_speech":"noun","answer":"시력은","sentence":"할머니는 작년부터 나이가 드시면서 시력은 점점 더 나빠지셨대요.","hint":"은/는"},
+  {"word":"인스턴트식품","part_of_speech":"noun","answer":"인스턴트식품이나","sentence":"요즘 너무 바빠서 끼니마다 인스턴트식품이나 먹으면서 지내고 있어요.","hint":"(이)나"},
+  {"word":"붓다","part_of_speech":"verb","answer":"부어 있었어요","sentence":"짠 음식을 먹고 잤더니 아침에 얼굴이 부어 있었어요.","hint":"-아/어 있다 + 았/었어요"},
+  {"word":"튼튼하다","part_of_speech":"adjective","answer":"튼튼한","sentence":"오래 쓸 수 있도록 튼튼한 가구를 사고 싶어요.","hint":"-(으)ㄴ"},
+  {"word":"꾸준히","part_of_speech":"adverb","answer":"꾸준히","sentence":"건강을 오래 유지하려면 꾸준히 운동하는 게 중요하다고 해요.","hint":""},
+  {"word":"오히려","part_of_speech":"adverb","answer":"오히려","sentence":"며칠 전부터 감기약을 먹었는데 오히려 몸이 더 아픈 것 같아요.","hint":""},
+  {"word":"활짝","part_of_speech":"adverb","answer":"활짝","sentence":"날씨가 따뜻한 봄이 되니까 공원에 꽃이 활짝 피었어요.","hint":""},
+  {"word":"땅에 닿다","part_of_speech":"idiom","answer":"땅에 닿았어요","sentence":"아기가 걸음마를 시작하면서 드디어 발이 처음으로 땅에 닿았어요.","hint":"-았/었어요"},
+  {"word":"여드름이 나다","part_of_speech":"idiom","answer":"여드름이 나서","sentence":"요즘 사춘기가 되면서 얼굴에 여드름이 나서 너무 걱정이에요.","hint":"-아/어서"}
+]

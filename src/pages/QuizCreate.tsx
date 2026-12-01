@@ -16,6 +16,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSIONS } from "@/lib/rbac/roles";
 import { isShortSentenceLevel } from "@/lib/quiz";
+import { missingWordsMessage } from "@/lib/quiz/missingWords";
 import { readEdgeFunctionError, isQuotaExceeded } from "@/lib/supabaseErrors";
 import type { Problem, SentenceMakingProblem, RecordingProblem, MatchupProblem, TypeAnswerProblem } from "@/types/quiz";
 
@@ -298,6 +299,9 @@ export default function QuizCreate() {
 
         toast.dismiss("quiz-generation");
         toast.success(`${allProblems.length}개 문제 생성 완료!`);
+        // 서버가 문제를 만들지 못해 뺀 단어가 있으면 어떤 단어인지 알려준다.
+        const missingMessage = missingWordsMessage(words, allProblems.map((p) => p.word));
+        if (missingMessage) toast.warning(missingMessage, { duration: 6000 });
       }
 
       // 말하기 연습 문제는 fillBlankEnabled 여부와 무관하게 빈칸 채우기 원본 문장에서
@@ -321,11 +325,9 @@ export default function QuizCreate() {
           })
         : allRecordingProblems;
 
-      // 프롬프트 모드는 입력 단어 배열이 없다. 생성된 문제에서 단어를 되뽑아 draft를 채운다.
-      const draftWords =
-        inputMode === "prompt"
-          ? allProblems.map((p) => p.word).filter(Boolean)
-          : words.slice(0, allProblems.length);
+      // 단어 목록은 두 모드 모두 실제로 만들어진 문제에서 뽑는다. 입력 단어를 앞에서부터 자르면
+      // 중간 단어의 문제가 빠졌을 때 목록이 문제와 어긋난다(학생 화면의 문제 순서도 이 목록을 쓴다).
+      const draftWords = allProblems.map((p) => p.word).filter(Boolean);
 
       // 새 초안을 만들 때는 이전 미리보기 단계 기억을 버린다.
       sessionStorage.removeItem("quizPreviewStage");
