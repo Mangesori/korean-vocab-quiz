@@ -39,6 +39,7 @@ import { Search, RefreshCw, ChevronLeft, ChevronRight, MoreHorizontal, Trash2 } 
 import { usePermissions } from '@/hooks/usePermissions';
 import { PERMISSIONS } from '@/lib/rbac/roles';
 import { formatDateShort } from '@/lib/formatDate';
+import { findAnswerIndex } from '@/lib/quiz/answerPosition';
 
 type SentenceBankRow = {
   id: string;
@@ -76,7 +77,7 @@ function useDebouncedValue<T>(value: T, delay: number): T {
 /** 문장에서 정답 범위를 찾아 [앞, 정답, 뒤]로 나눈다. */
 function splitAnswer(sentence: string, answer: string) {
   if (!answer) return { pre: sentence, ans: '', post: '' };
-  const i = sentence.indexOf(answer);
+  const i = findAnswerIndex(sentence, answer);
   if (i === -1) {
     if (import.meta.env.DEV) {
       console.warn('[AdminSentenceBank] 정답이 문장에서 발견되지 않음:', { sentence, answer });

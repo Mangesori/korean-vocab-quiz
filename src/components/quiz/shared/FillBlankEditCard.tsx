@@ -262,7 +262,11 @@ export function FillBlankEditCard({
               <Label className="text-xs uppercase tracking-wide text-muted-foreground font-medium">
                 힌트
               </Label>
-              <p className="px-3 py-2 rounded-md bg-muted text-sm">{problem.hint}</p>
+              {problem.hint?.trim() ? (
+                <p className="px-3 py-2 rounded-md bg-muted text-sm">{problem.hint}</p>
+              ) : (
+                <p className="px-3 py-2 rounded-md bg-muted text-sm text-muted-foreground">없음</p>
+              )}
             </div>
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">

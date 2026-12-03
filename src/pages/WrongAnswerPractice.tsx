@@ -26,6 +26,7 @@ import { WordMagnetStage, type WordMagnetProblemData } from '@/components/quiz/W
 import { SentenceMakingStage } from '@/components/quiz/SentenceMakingStage';
 import { SpeakingStage } from '@/components/quiz/SpeakingStage';
 import { parseSentenceToItems, assembleForDisplay, stripSpaces } from '@/lib/korean/wordMagnet';
+import { findAnswerIndex } from '@/lib/quiz/answerPosition';
 
 // localStorage 계약 — ReviewToday/WrongAnswerNotebook/StudentDashboard/QuizResult
 // 4곳이 전부 이 모양으로 채운다. 이 계약은 이 파일 안에서만 흡수하고 바꾸지 않는다.
@@ -77,7 +78,7 @@ const hasBlank = (sentence: string) => /\(\s*\)|\(\)/.test(sentence);
 
 // 완성형 문장 + 정답에서 빈칸 채우기용 문장을 만든다. 정답이 문장 안에 없으면 null.
 const toBlankSentence = (sentence: string, answer: string): string | null => {
-  const at = sentence.indexOf(answer);
+  const at = findAnswerIndex(sentence, answer);
   if (at < 0) return null;
   return sentence.slice(0, at) + '( )' + sentence.slice(at + answer.length);
 };

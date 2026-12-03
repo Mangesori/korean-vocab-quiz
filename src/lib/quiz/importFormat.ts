@@ -15,6 +15,7 @@
  * 때문이다. 빈칸이 뚫린 채로 받으면 나머지 3종이 문장을 복원해야 한다.
  */
 import { parseSentenceToItems } from "@/lib/korean/wordMagnet";
+import { findAnswerIndex } from "./answerPosition";
 import type {
   MatchupProblem,
   Problem,
@@ -139,7 +140,7 @@ export function parseImportText(text: string): ParseResult {
  * (예: "친구가 저를 도와주면 저도 도와줘요" — 둘 다 뚫으면 문제가 성립하지 않는다.)
  */
 export function toBlankSentence(sentence: string, answer: string): string {
-  const at = sentence.indexOf(answer);
+  const at = findAnswerIndex(sentence, answer);
   if (at < 0) return sentence;
   return sentence.slice(0, at) + "( )" + sentence.slice(at + answer.length);
 }
